@@ -1,0 +1,143 @@
+# Expedite Gateway — Phase 1 foundation
+
+Branded starter for Expedite International India’s unified application delivery and security management platform.
+
+## What is included
+
+- Responsive React + TypeScript dashboard and application inventory UI.
+- Initial Express API with sign-in/session endpoints, role-checked application and policy management, PostgreSQL persistence, and audit entries.
+- Application Gateway configuration pages for backend pools, backend settings, health probes, listeners, routing rules, SSL secret references, and WAF policies.
+- A separate Load Balancers page for round robin, least connections, and weighted round robin configuration.
+- A self-hosted NGINX + ModSecurity/OWASP CRS runtime in Docker Compose, initially protecting the Expedite Gateway UI as a test origin.
+- PostgreSQL schema for users, applications, network rules, gateway configuration records, and audit logs.
+- Docker Compose deployment for the frontend, API, and database.
+
+The dashboard still uses representative sample metrics and application rows. IP, domain, and port policy pages, along with the Application Gateway and Load Balancers pages, read and write authenticated records through the API. The Compose WAF runtime actively filters HTTP traffic to the Expedite Gateway UI using the bundled OWASP CRS rules in prevention mode. Other saved listener, backend, and WAF policy records do not yet change the runtime or protect additional applications. This is a local service; it does not connect to Azure or configure DNS, host firewalls, BunkerWeb, or HAProxy. Outbound website filtering requires a separate configured proxy or DNS service.
+
+The approved Expedite logo mark is in `frontend/public/Expedite-mark.png` and appears in the header and workspace switcher. The original full company wordmark is also preserved at `frontend/public/Expedite-logo.png`. Both supplied assets are used without modifying the artwork.
+
+## Run the UI locally
+
+Requirements: Node.js 20+ and npm.
+
+```powershell
+npm install --prefix frontend
+npm run dev
+```
+
+Open `http://localhost:5173` for the development preview. This bypasses the WAF. For the integrated Docker deployment, open `http://localhost` through the local WAF.
+
+## Run the Phase 1 services with Docker Compose
+
+1. Copy `.env.example` to `.env`.
+2. Replace `POSTGRES_PASSWORD` and `JWT_SECRET` with unique random values. Use a hexadecimal value for `POSTGRES_PASSWORD` so it is safe in the internal PostgreSQL connection URL. Do not commit `.env`.
+3. `APP_ORIGIN` must match the browser-facing gateway origin. HTTPS is not enabled in this initial runtime.
+4. Start the services:
+
+```powershell
+docker compose up --build -d
+```
+
+The UI is served through the local WAF at `http://localhost` by default. The gateway binds host port 80 to loopback only; the frontend, API, and database remain internal to the Compose network. Set `GATEWAY_HTTP_PORT` if port 80 is already in use, and update `APP_ORIGIN` to the matching origin. Keep the HTTP-only runtime on loopback; do not expose login traffic to an untrusted network.
+
+For an existing `.env`, update `APP_ORIGIN` from the previous `http://localhost:8080` value to `http://localhost` before recreating the services. The old frontend host port is no longer published so it cannot bypass the WAF.
+
+The initial gateway origin is `frontend:8080`, the Expedite Gateway UI. The WAF runtime uses OWASP CRS 4.32 in prevention mode and includes the standard CRS protections for SQLi, XSS, LFI/RFI, RCE, PHP, Node.js, protocol enforcement/attacks, HTTP methods, and session fixation. `MS-ThreatIntel-WebShells` is Microsoft-specific and is not included in OWASP CRS. HTTPS is intentionally not exposed yet; add a real certificate/key and HTTPS listener before enabling port 443. Do not expose port 8080 directly as that would bypass the WAF. Inspect gateway access/WAF events with `docker compose logs -f waf-gateway`.
+
+On a new database volume, Compose initializes the policy tables and gateway configuration table from migrations `002-network-policies.sql` through `007-monitoring-events.sql`. For an existing database, apply each migration that has not already been applied.
+
+The policy pages require an administrator account. Create the initial account with the bootstrap instructions below, open the application, select **IP Management**, **Network Policies**, or **Port Management**, then sign in. Security Administrators can write IP and domain rules; Network Administrators can write port policies. Super Administrators can write all three.
+
+For the gateway configuration pages, use this dependency order: create an SSL setting before an HTTPS listener; create a backend pool before its health probe; create backend pools, backend settings, and a listener before a routing rule; create a backend pool (and optionally a health probe) before a load balancer; create a Traffic Manager profile before its endpoints; and create an NSG before its rules. Edge Delivery routes and domains similarly require their referenced endpoints and origin groups first. WAF policies are in the Application Gateway WAF tab and the WAF Security navigation entry. Security Administrators can manage WAF policies; Network Administrators manage the other gateway configuration types.
+
+PowerShell:
+
+```powershell
+Get-Content .\database\migrations\002-network-policies.sql | docker compose exec -T database psql -U gateway -d expedite_gateway
+Get-Content .\database\migrations\003-gateway-configs.sql | docker compose exec -T database psql -U gateway -d expedite_gateway
+Get-Content .\database\migrations\004-edge-delivery.sql | docker compose exec -T database psql -U gateway -d expedite_gateway
+Get-Content .\database\migrations\005-traffic-manager.sql | docker compose exec -T database psql -U gateway -d expedite_gateway
+Get-Content .\database\migrations\006-network-security-groups.sql | docker compose exec -T database psql -U gateway -d expedite_gateway
+Get-Content .\database\migrations\007-monitoring-events.sql | docker compose exec -T database psql -U gateway -d expedite_gateway
+```
+
+Ubuntu:
+
+```bash
+docker compose exec -T database psql -U gateway -d expedite_gateway < database/migrations/002-network-policies.sql
+docker compose exec -T database psql -U gateway -d expedite_gateway < database/migrations/003-gateway-configs.sql
+docker compose exec -T database psql -U gateway -d expedite_gateway < database/migrations/004-edge-delivery.sql
+docker compose exec -T database psql -U gateway -d expedite_gateway < database/migrations/005-traffic-manager.sql
+docker compose exec -T database psql -U gateway -d expedite_gateway < database/migrations/006-network-security-groups.sql
+docker compose exec -T database psql -U gateway -d expedite_gateway < database/migrations/007-monitoring-events.sql
+```
+
+On Ubuntu 22.04/24.04, install Docker Engine and the Docker Compose plugin, then run:
+
+```bash
+cp .env.example .env
+openssl rand -hex 32
+docker compose up --build -d
+```
+
+Generate independent values for `POSTGRES_PASSWORD` and `JWT_SECRET` and paste them into `.env` before starting the services. For a public deployment, put the UI behind HTTPS and set `APP_ORIGIN` and `COOKIE_SECURE=true`.
+
+## Create the first administrator
+
+After the database is healthy, set the bootstrap values in the current PowerShell session and run the one-time bootstrap container. The database does not need a published host port:
+
+```powershell
+$env:ADMIN_EMAIL = "admin@example.com"
+$env:ADMIN_PASSWORD = "<unique password of at least 14 characters>"
+docker compose --profile bootstrap run --rm admin-bootstrap
+Remove-Item Env:ADMIN_EMAIL, Env:ADMIN_PASSWORD
+```
+
+On Ubuntu, export `ADMIN_EMAIL` and `ADMIN_PASSWORD` in the shell before running `docker compose --profile bootstrap run --rm admin-bootstrap`, then unset both. The script hashes the password and creates a `super_admin` user if the email is unused. It refuses to overwrite an existing account. Do not use the example values as production credentials.
+
+## API endpoints in this phase
+
+- `GET /api/health` — API and database health.
+- `POST /api/auth/login` — email/password login, rate limited; issues an HTTP-only session cookie.
+- `POST /api/auth/logout` and `GET /api/auth/me`.
+- `GET /api/applications` — authenticated application listing.
+- `POST /api/applications` — application or super administrator only; validates the domain, persists an initially disabled application, and records an audit event.
+- `GET/POST/DELETE /api/ip-rules` — authenticated reads; security or super administrator writes.
+- `GET/POST/DELETE /api/domain-rules` — authenticated reads; security or super administrator writes.
+- `GET/POST/DELETE /api/port-policies` — authenticated reads; network or super administrator writes.
+- `GET/POST/DELETE /api/gateway-configs` — authenticated reads; typed configuration validation and role-checked writes. `kind` selects an Application Gateway, Load Balancer, Edge Delivery, Traffic Manager, or Network Security Group configuration record.
+- `POST /api/monitoring/ingest` — accepts normalized self-hosted log batches authenticated with `X-Log-Ingest-Token`.
+- `GET /api/monitoring/events` — authenticated local event listing and traffic summaries.
+- `POST /api/monitoring/query` — role-checked, read-only local KQL-like query against ingested events.
+
+## Local traffic monitoring
+
+Monitoring is an Azure Monitor–inspired local workspace; it does not connect to Azure and does not require an Azure account, Azure credentials, or Azure resources. Sign in with an Expedite Gateway account to view the workspace. Its data comes only from self-hosted log sources that you configure to send events to this app. No events are fabricated, and saved gateway/NSG/WAF/Front Door settings do not produce live traffic logs or enforce policies.
+
+To enable log ingestion, generate a random token (for example, `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`), put it in `LOG_INGEST_TOKEN` in `.env`, then recreate the API service with `docker compose up -d --force-recreate backend`. Keep the token secret and provide it only to trusted log shippers. The ingest endpoint accepts batches of up to 100 events. Each event includes a `source` (`nginx`, `haproxy`, `bunkerweb`, or `other`), `component` (`application_gateway`, `nsg`, `waf`, or `front_door`), `eventType` (`request`, `flow`, `waf`, or `system`), and `action` (`allowed`, `blocked`, `detected`, `routed`, `denied`, or `unknown`). Optional fields include IP addresses, ports, protocol, request URI, status code, message, resource name, and ISO timestamp. Sensitive URL query values and common credential patterns in messages are redacted during ingestion.
+
+Example request (replace the token placeholder locally; do not commit it):
+
+```powershell
+curl.exe -X POST http://localhost/api/monitoring/ingest `
+  -H "Content-Type: application/json" `
+  -H "X-Log-Ingest-Token: <your-log-ingest-token>" `
+  --data-raw '[{"source":"nginx","component":"application_gateway","eventType":"request","action":"allowed","sourceIp":"192.0.2.10","destinationPort":443,"protocol":"https","requestUri":"/health","statusCode":200}]'
+```
+
+The query editor supports a bounded, read-only KQL-like subset over `GatewayLogs` (an alias for the local event table): `where`, `project`, `order by`, and `take`. It accepts allowlisted fields and parameterized comparisons only, limits results to the last 30 days and at most 200 rows, and is not full Azure KQL. Example:
+
+```text
+GatewayLogs
+| where timestamp > ago(1h)
+| where component == "waf"
+| project timestamp, source, action, source_ip, request_uri, status_code
+| order by timestamp desc
+| take 100
+```
+
+Policy writes validate input and are transactionally audit logged. IP/CIDR rules accept IPv4 and IPv6; domain rules accept DNS hostnames (not full URLs or wildcard patterns); ports are limited to 1–65535 and TCP/UDP/both. The Network Security Groups workspace supports inbound/outbound protocol and port ranges, source/destination IP or CIDR selectors, unique per-group priorities, and allow/deny actions. Gateway configuration references are validated and saved in dependency order. The Edge Delivery workspace includes endpoint, origin group, custom domain, TLS secret reference, route, constrained rules-engine, cache, and edge WAF records inspired by Azure Front Door concepts. Traffic Manager includes DNS profiles, routing method, health monitor, and endpoints with priority, weight, geographic, and subnet selectors. SSL forms accept a secret-store reference only; never paste private keys. These endpoints only store and return records. No NSG, gateway, or edge configuration is applied, DNS records are not published, and no health checks or traffic steering run. There is no shell-command execution path or direct control-plane integration with BunkerWeb, HAProxy, Docker sockets, DNS, or host firewalls; monitoring accepts only explicitly submitted normalized events.
+
+## Logo
+
+The UI uses the supplied compact logo mark alongside the Expedite Gateway product name. The complete company wordmark is preserved as a separate asset. Keep the original assets unchanged when adjusting placement or sizing.
