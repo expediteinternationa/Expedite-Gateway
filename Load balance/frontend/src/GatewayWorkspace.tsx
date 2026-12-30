@@ -1,0 +1,769 @@
+import { useEffect, useMemo, useState } from "react";
+import { AlertTriangle, Check, Layers3, Plus, Search, ShieldCheck, Trash2 } from "lucide-react";
+import { ApiError, apiRequest, type SessionUser } from "./api";
+
+type GatewayKind =
+  | "backend_pool"
+  | "backend_setting"
+  | "health_probe"
+  | "listener"
+  | "routing_rule"
+  | "ssl_setting"
+  | "waf_policy"
+  | "load_balancer"
+  | "edge_endpoint"
+  | "origin_group"
+  | "edge_domain"
+  | "edge_tls"
+  | "edge_route"
+  | "edge_rule_set"
+  | "edge_cache"
+  | "edge_waf"
+  | "traffic_profile"
+  | "traffic_endpoint"
+  | "network_security_group"
+  | "nsg_rule";
+type GatewayConfig = Record<string, string | number | boolean | GatewayTarget[] | string[] | undefined>;
+type GatewayTarget = { host: string; port: number; protocol: "http" | "https"; weight: number };
+type GatewayRecord = { id: string; kind: GatewayKind; name: string; config: GatewayConfig; created_at: string };
+type GatewayUser = SessionUser | null;
+type Field = { name: string; label: string; type: "text" | "number" | "select" | "textarea" | "checkbox"; placeholder?: string; min?: number; max?: number; options?: { value: string; label: string }[]; referenceKind?: GatewayKind };
+
+const gatewayTabs: { kind: GatewayKind; label: string }[] = [
+  { kind: "backend_pool", label: "Backend pools" },
+  { kind: "backend_setting", label: "Backend settings" },
+  { kind: "health_probe", label: "Health probes" },
+  { kind: "listener", label: "Listeners" },
+  { kind: "routing_rule", label: "Routing rules" },
+  { kind: "ssl_setting", label: "SSL settings" },
+  { kind: "waf_policy", label: "WAF" },
+];
+
+const edgeTabs: { kind: GatewayKind; label: string }[] = [
+  { kind: "edge_endpoint", label: "Endpoints" },
+  { kind: "origin_group", label: "Origin groups" },
+  { kind: "edge_domain", label: "Custom domains" },
+  { kind: "edge_tls", label: "TLS certificates" },
+  { kind: "edge_route", label: "Routes" },
+  { kind: "edge_rule_set", label: "Rules engine" },
+  { kind: "edge_cache", label: "Caching" },
+  { kind: "edge_waf", label: "WAF" },
+];
+
+const trafficTabs: { kind: GatewayKind; label: string }[] = [
+  { kind: "traffic_profile", label: "Profiles" },
+  { kind: "traffic_endpoint", label: "Endpoints" },
+];
+
+const nsgTabs: { kind: GatewayKind; label: string }[] = [
+  { kind: "network_security_group", label: "NSGs" },
+  { kind: "nsg_rule", label: "Rules" },
+];
+
+const wafRuleGroups = [
+  ["GENERAL", "General attack patterns", true],
+  ["SQLI", "SQL injection", true],
+  ["XSS", "Cross-site scripting", true],
+  ["LFI", "Local file inclusion", true],
+  ["RFI", "Remote file inclusion", true],
+  ["RCE", "Remote code execution", true],
+  ["PHP", "PHP injection", true],
+  ["NodeJS", "Node.js attack patterns", true],
+  ["PROTOCOL-ATTACK", "HTTP protocol attacks", true],
+  ["PROTOCOL-ENFORCEMENT", "HTTP protocol enforcement", true],
+  ["METHOD-ENFORCEMENT", "Restrict HTTP methods", true],
+  ["SESSION-FIXATION", "Session fixation", true],
+  ["MS-ThreatIntel-WebShells", "Microsoft threat-intelligence web shells", false],
+] as const;
+
+const definitions: Record<GatewayKind, { label: string; description: string; endpoint: string; fields: Field[]; roles: SessionUser["role"][] }> = {
+  backend_pool: {
+    label: "Backend pool",
+    description: "Group one or more application servers as routing targets.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [{ name: "targets", label: "Backend targets (one per line)", type: "textarea", placeholder: "10.10.1.20:8080 1\nhttps://10.10.1.21:8443 3" }],
+  },
+  backend_setting: {
+    label: "Backend setting",
+    description: "Configure the protocol, port, timeout, and cookie affinity for backend connections.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "protocol", label: "Backend protocol", type: "select", options: [{ value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }] },
+      { name: "port", label: "Backend port", type: "number", min: 1, max: 65535, placeholder: "8080" },
+      { name: "connectionTimeoutSeconds", label: "Connection timeout (seconds)", type: "number", min: 1, max: 300, placeholder: "20" },
+      { name: "requestTimeoutSeconds", label: "Request timeout (seconds)", type: "number", min: 1, max: 3600, placeholder: "60" },
+      { name: "cookieAffinity", label: "Enable cookie-based session affinity", type: "checkbox" },
+    ],
+  },
+  health_probe: {
+    label: "Health probe",
+    description: "Define how backend health is checked before it receives traffic.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "backendPoolName", label: "Backend pool", type: "select", referenceKind: "backend_pool" },
+      { name: "protocol", label: "Probe protocol", type: "select", options: [{ value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }] },
+      { name: "path", label: "Probe path", type: "text", placeholder: "/health" },
+      { name: "intervalSeconds", label: "Interval (seconds)", type: "number", min: 5, max: 300, placeholder: "30" },
+      { name: "timeoutSeconds", label: "Timeout (seconds)", type: "number", min: 1, max: 120, placeholder: "5" },
+      { name: "unhealthyThreshold", label: "Unhealthy threshold", type: "number", min: 1, max: 10, placeholder: "3" },
+      { name: "expectedStatusCode", label: "Expected HTTP status", type: "number", min: 200, max: 599, placeholder: "200" },
+    ],
+  },
+  listener: {
+    label: "Listener",
+    description: "Set the frontend hostname, port, and HTTP/HTTPS protocol.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "host", label: "Hostname or *", type: "text", placeholder: "app.example.com" },
+      { name: "protocol", label: "Protocol", type: "select", options: [{ value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }] },
+      { name: "port", label: "Frontend port", type: "number", min: 1, max: 65535, placeholder: "443" },
+      { name: "sslSettingName", label: "SSL setting (required for HTTPS)", type: "select", referenceKind: "ssl_setting" },
+    ],
+  },
+  routing_rule: {
+    label: "Routing rule",
+    description: "Connect a listener and path pattern to a backend pool and backend setting.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "listenerName", label: "Listener", type: "select", referenceKind: "listener" },
+      { name: "pathPrefix", label: "Path prefix", type: "text", placeholder: "/api/*" },
+      { name: "backendPoolName", label: "Backend pool", type: "select", referenceKind: "backend_pool" },
+      { name: "backendSettingName", label: "Backend setting", type: "select", referenceKind: "backend_setting" },
+      { name: "priority", label: "Priority (lower runs first)", type: "number", min: 1, max: 20000, placeholder: "100" },
+    ],
+  },
+  ssl_setting: {
+    label: "SSL setting",
+    description: "Reference a certificate stored outside the app; private keys are never uploaded here.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "hostname", label: "Certificate hostname", type: "text", placeholder: "app.example.com" },
+      { name: "certificateSecretRef", label: "Certificate secret reference", type: "text", placeholder: "vault/expedite/app-cert" },
+      { name: "tlsMinimumVersion", label: "Minimum TLS version", type: "select", options: [{ value: "1.2", label: "TLS 1.2" }, { value: "1.3", label: "TLS 1.3" }] },
+    ],
+  },
+  waf_policy: {
+    label: "WAF policy",
+    description: "Save an OWASP Core Rule Set policy in detection or prevention mode.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "security_admin"],
+    fields: [
+      { name: "mode", label: "Operating mode", type: "select", options: [{ value: "detection", label: "Detection only" }, { value: "prevention", label: "Prevention" }] },
+      { name: "ruleset", label: "Rule set", type: "select", options: [{ value: "OWASP CRS 4.x", label: "OWASP CRS 4.x" }, { value: "OWASP CRS 3.3", label: "OWASP CRS 3.3" }] },
+      { name: "anomalyThreshold", label: "Anomaly threshold", type: "number", min: 1, max: 20, placeholder: "5" },
+      { name: "enabled", label: "Enable this saved policy", type: "checkbox" },
+    ],
+  },
+  load_balancer: {
+    label: "Load balancer",
+    description: "Save a load-balancing algorithm and associate it with backend resources.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "algorithm", label: "Algorithm", type: "select", options: [{ value: "round_robin", label: "Round robin" }, { value: "least_connections", label: "Least connections" }, { value: "weighted_round_robin", label: "Weighted round robin" }] },
+      { name: "backendPoolName", label: "Backend pool", type: "select", referenceKind: "backend_pool" },
+      { name: "healthProbeName", label: "Health probe (optional)", type: "select", referenceKind: "health_probe" },
+      { name: "sessionPersistence", label: "Enable session persistence", type: "checkbox" },
+    ],
+  },
+  edge_endpoint: {
+    label: "Edge endpoint",
+    description: "Register a public edge hostname for domain and route configuration.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "hostname", label: "Endpoint hostname", type: "text", placeholder: "edge.expediteintl.in" },
+      { name: "enabled", label: "Enable in saved configuration", type: "checkbox" },
+    ],
+  },
+  origin_group: {
+    label: "Origin group",
+    description: "Group origin servers and define health sampling, priority, and weighted distribution.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "origins", label: "Origins (one URL, weight, priority per line)", type: "textarea", placeholder: "https://10.10.1.20:443 1 1\nhttp://10.10.2.20:8080 2 2" },
+      { name: "probePath", label: "Origin health path", type: "text", placeholder: "/health" },
+      { name: "probeIntervalSeconds", label: "Probe interval (seconds)", type: "number", min: 5, max: 300, placeholder: "30" },
+      { name: "sampleSize", label: "Health sample size", type: "number", min: 1, max: 10, placeholder: "4" },
+      { name: "successfulSamples", label: "Successful samples required", type: "number", min: 1, max: 10, placeholder: "3" },
+      { name: "latencySensitivityMs", label: "Latency sensitivity (ms)", type: "number", min: 0, max: 1000, placeholder: "50" },
+    ],
+  },
+  edge_domain: {
+    label: "Custom domain",
+    description: "Associate a company hostname with an edge endpoint and validation method.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "hostname", label: "Custom domain", type: "text", placeholder: "www.expediteintl.in" },
+      { name: "endpointName", label: "Edge endpoint", type: "select", referenceKind: "edge_endpoint" },
+      { name: "validationMethod", label: "Domain validation", type: "select", options: [{ value: "cname", label: "CNAME record" }, { value: "dns_txt", label: "DNS TXT record" }] },
+    ],
+  },
+  edge_tls: {
+    label: "TLS certificate",
+    description: "Reference a certificate in your secret store for a validated custom domain.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "domainName", label: "Custom domain", type: "select", referenceKind: "edge_domain" },
+      { name: "certificateSecretRef", label: "Certificate secret reference", type: "text", placeholder: "vault/expedite/edge-certificate" },
+      { name: "minimumTlsVersion", label: "Minimum TLS version", type: "select", options: [{ value: "1.2", label: "TLS 1.2" }, { value: "1.3", label: "TLS 1.3" }] },
+    ],
+  },
+  edge_route: {
+    label: "Edge route",
+    description: "Map endpoint hostnames and path patterns to origin groups with forwarding and redirect options.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "endpointName", label: "Edge endpoint", type: "select", referenceKind: "edge_endpoint" },
+      { name: "domainName", label: "Custom domain (optional)", type: "select", referenceKind: "edge_domain" },
+      { name: "originGroupName", label: "Origin group", type: "select", referenceKind: "origin_group" },
+      { name: "pathPatterns", label: "Path patterns (one per line)", type: "textarea", placeholder: "/*\n/api/*" },
+      { name: "forwardingProtocol", label: "Origin forwarding protocol", type: "select", options: [{ value: "https_only", label: "HTTPS only" }, { value: "http_only", label: "HTTP only" }, { value: "match_incoming", label: "Match incoming request" }] },
+      { name: "httpsRedirect", label: "Redirect HTTP requests to HTTPS", type: "checkbox" },
+      { name: "compressionEnabled", label: "Enable response compression", type: "checkbox" },
+    ],
+  },
+  edge_rule_set: {
+    label: "Rules engine rule",
+    description: "Save a constrained match and action rule for a route.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin", "security_admin"],
+    fields: [
+      { name: "routeName", label: "Edge route", type: "select", referenceKind: "edge_route" },
+      { name: "matchType", label: "Match condition", type: "select", options: [{ value: "url_path", label: "URL path" }, { value: "request_header", label: "Request header" }, { value: "query_string", label: "Query string" }] },
+      { name: "operator", label: "Operator", type: "select", options: [{ value: "equals", label: "Equals" }, { value: "contains", label: "Contains" }, { value: "begins_with", label: "Begins with" }] },
+      { name: "matchValue", label: "Match value", type: "text", placeholder: "/legacy/*" },
+      { name: "action", label: "Action", type: "select", options: [{ value: "redirect", label: "Redirect" }, { value: "rewrite", label: "URL rewrite" }, { value: "add_response_header", label: "Add response header" }, { value: "block", label: "Block request" }] },
+      { name: "actionValue", label: "Action value (optional for block)", type: "text", placeholder: "https://new.example.com or X-Header: value" },
+    ],
+  },
+  edge_cache: {
+    label: "Cache policy",
+    description: "Save a route cache behavior, TTL, query-string selection, and compression preference.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "routeName", label: "Edge route", type: "select", referenceKind: "edge_route" },
+      { name: "behavior", label: "Query-string behavior", type: "select", options: [{ value: "disabled", label: "Do not cache" }, { value: "ignore_query_string", label: "Ignore query strings" }, { value: "use_query_string", label: "Include query strings" }] },
+      { name: "queryStringParameters", label: "Query parameters to include (comma-separated)", type: "text", placeholder: "lang,version" },
+      { name: "defaultTtlSeconds", label: "Default TTL (seconds)", type: "number", min: 0, max: 86400, placeholder: "3600" },
+      { name: "compressionEnabled", label: "Enable compression", type: "checkbox" },
+    ],
+  },
+  edge_waf: {
+    label: "Edge WAF policy",
+    description: "Save an OWASP CRS policy and bot-protection preference for an edge endpoint.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "security_admin"],
+    fields: [
+      { name: "endpointName", label: "Edge endpoint", type: "select", referenceKind: "edge_endpoint" },
+      { name: "mode", label: "Operating mode", type: "select", options: [{ value: "detection", label: "Detection only" }, { value: "prevention", label: "Prevention" }] },
+      { name: "ruleset", label: "Rule set", type: "select", options: [{ value: "OWASP CRS 4.x", label: "OWASP CRS 4.x" }, { value: "OWASP CRS 3.3", label: "OWASP CRS 3.3" }] },
+      { name: "anomalyThreshold", label: "Anomaly threshold", type: "number", min: 1, max: 20, placeholder: "5" },
+      { name: "botProtection", label: "Enable bot-protection policy", type: "checkbox" },
+    ],
+  },
+  traffic_profile: {
+    label: "Traffic profile",
+    description: "Configure a DNS traffic profile, routing method, DNS TTL, and endpoint health monitoring.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "dnsName", label: "Profile DNS name", type: "text", placeholder: "traffic.expediteintl.in" },
+      { name: "routingMethod", label: "Routing method", type: "select", options: [{ value: "priority", label: "Priority" }, { value: "weighted", label: "Weighted" }, { value: "performance", label: "Performance" }, { value: "geographic", label: "Geographic" }, { value: "multivalue", label: "Multi-value" }, { value: "subnet", label: "Subnet" }] },
+      { name: "dnsTtlSeconds", label: "DNS TTL (seconds)", type: "number", min: 0, max: 86400, placeholder: "60" },
+      { name: "monitorProtocol", label: "Monitor protocol", type: "select", options: [{ value: "https", label: "HTTPS" }, { value: "http", label: "HTTP" }] },
+      { name: "monitorPort", label: "Monitor port", type: "number", min: 1, max: 65535, placeholder: "443" },
+      { name: "monitorPath", label: "Monitor path", type: "text", placeholder: "/health" },
+      { name: "monitorIntervalSeconds", label: "Monitor interval (seconds)", type: "number", min: 10, max: 120, placeholder: "30" },
+      { name: "toleratedFailures", label: "Tolerated failures", type: "number", min: 1, max: 10, placeholder: "3" },
+    ],
+  },
+  traffic_endpoint: {
+    label: "Traffic endpoint",
+    description: "Add an endpoint to a saved profile, including routing priority, weight, health state, and optional geo/subnet selectors.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "profileName", label: "Traffic profile", type: "select", referenceKind: "traffic_profile" },
+      { name: "endpointType", label: "Endpoint type", type: "select", options: [{ value: "external_endpoint", label: "External endpoint" }, { value: "nested_endpoint", label: "Nested profile endpoint" }, { value: "azure_endpoint", label: "Azure-hosted DNS target" }] },
+      { name: "target", label: "Target hostname or IP", type: "text", placeholder: "app.expediteintl.in" },
+      { name: "priority", label: "Priority (1 is highest)", type: "number", min: 1, max: 100, placeholder: "1" },
+      { name: "weight", label: "Weight (1–1000)", type: "number", min: 1, max: 1000, placeholder: "100" },
+      { name: "geographicLocation", label: "Geographic location (geographic profiles)", type: "text", placeholder: "India" },
+      { name: "sourceCidrs", label: "Source CIDRs (subnet profiles; one per line)", type: "textarea", placeholder: "203.0.113.0/24\n2001:db8::/32" },
+      { name: "enabled", label: "Enable in saved configuration", type: "checkbox" },
+    ],
+  },
+  network_security_group: {
+    label: "Network security group",
+    description: "Create a group to organize inbound and outbound port-filtering rules.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "resourceScope", label: "Association type", type: "select", options: [{ value: "subnet", label: "Subnet" }, { value: "network_interface", label: "Network interface" }] },
+      { name: "targetResource", label: "Target subnet or interface (optional)", type: "text", placeholder: "e.g. production-subnet" },
+    ],
+  },
+  nsg_rule: {
+    label: "NSG rule",
+    description: "Define priority-ordered inbound or outbound rules using protocol, port ranges, and IP/CIDR selectors.",
+    endpoint: "/api/gateway-configs",
+    roles: ["super_admin", "network_admin"],
+    fields: [
+      { name: "networkSecurityGroupName", label: "Network security group", type: "select", referenceKind: "network_security_group" },
+      { name: "direction", label: "Direction", type: "select", options: [{ value: "inbound", label: "Inbound" }, { value: "outbound", label: "Outbound" }] },
+      { name: "priority", label: "Priority (100–4096; lower runs first)", type: "number", min: 100, max: 4096, placeholder: "100" },
+      { name: "protocol", label: "Protocol", type: "select", options: [{ value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }, { value: "any", label: "Any" }] },
+      { name: "sourceAddressPrefix", label: "Source address (IP/CIDR or *)", type: "text", placeholder: "*" },
+      { name: "sourcePortRange", label: "Source port or range", type: "text", placeholder: "* or 1024-65535" },
+      { name: "destinationAddressPrefix", label: "Destination address (IP/CIDR or *)", type: "text", placeholder: "*" },
+      { name: "destinationPortRange", label: "Destination port or range", type: "text", placeholder: "443 or 8000-8100" },
+      { name: "action", label: "Action", type: "select", options: [{ value: "allow", label: "Allow" }, { value: "deny", label: "Deny" }] },
+      { name: "description", label: "Description (optional)", type: "text", placeholder: "Allow HTTPS from the partner network" },
+    ],
+  },
+};
+
+const roleLabels: Record<SessionUser["role"], string> = {
+  super_admin: "Super Administrator",
+  network_admin: "Network Administrator",
+  security_admin: "Security Administrator",
+  application_admin: "Application Administrator",
+  monitoring_user: "Monitoring User",
+};
+
+export function GatewayWorkspace({
+  scope,
+  initialKind,
+  user,
+  onSignIn,
+  onSessionExpired,
+  apiError,
+}: {
+  scope: "application-gateway" | "load-balancer" | "edge-delivery" | "traffic-manager" | "network-security-group";
+  initialKind?: GatewayKind;
+  user: GatewayUser;
+  onSignIn: () => void;
+  onSessionExpired: () => void;
+  apiError: string;
+}) {
+  const defaultKind = initialKind ?? (scope === "load-balancer" ? "load_balancer" : scope === "edge-delivery" ? "edge_endpoint" : scope === "traffic-manager" ? "traffic_profile" : scope === "network-security-group" ? "network_security_group" : "backend_pool");
+  const [selectedKind, setSelectedKind] = useState<GatewayKind>(defaultKind);
+  const [records, setRecords] = useState<GatewayRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
+  const [modalOpen, setModalOpen] = useState(false);
+  useEffect(() => {
+    setSelectedKind(defaultKind);
+    setSearch("");
+    setError("");
+    setModalOpen(false);
+  }, [defaultKind]);
+  const kinds = scope === "load-balancer"
+    ? [{ kind: "load_balancer" as const, label: "Load balancers" }]
+    : scope === "edge-delivery" ? edgeTabs : scope === "traffic-manager" ? trafficTabs : scope === "network-security-group" ? nsgTabs : gatewayTabs;
+  const definition = definitions[selectedKind];
+  const sectionTitle = pluralize(definition.label);
+  const canWrite = user !== null && definition.roles.includes(user.role);
+
+  useEffect(() => {
+    if (!user) {
+      setRecords([]);
+      setError("");
+      return;
+    }
+
+    let active = true;
+    setLoading(true);
+    setError("");
+    apiRequest<{ configs: GatewayRecord[] }>("/api/gateway-configs")
+      .then(({ configs }) => { if (active) setRecords(configs); })
+      .catch((cause: unknown) => {
+        if (!active) return;
+        if (cause instanceof ApiError && cause.status === 401) {
+          setError("Your session expired. Sign in again to load gateway configurations.");
+          onSessionExpired();
+        } else {
+          setError(cause instanceof Error ? cause.message : "Could not load gateway configurations.");
+        }
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [user, onSessionExpired]);
+
+  const visibleRecords = useMemo(() => {
+    const filtered = records
+      .filter((record) => record.kind === selectedKind)
+      .filter((record) => `${record.name} ${summarize(record)}`.toLowerCase().includes(search.toLowerCase()));
+    return selectedKind === "nsg_rule"
+      ? filtered.sort((left, right) => Number(left.config.priority) - Number(right.config.priority))
+      : filtered;
+  }, [records, search, selectedKind]);
+
+  const saveConfig = async (form: FormData) => {
+    let config: GatewayConfig;
+    try {
+      config = buildConfig(selectedKind, form);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Check the configuration values.");
+      return;
+    }
+
+    setSaving(true);
+    setError("");
+    try {
+      const saved = await apiRequest<{ config: GatewayRecord }>(definition.endpoint, {
+        method: "POST",
+        body: JSON.stringify({ kind: selectedKind, name: String(form.get("name") ?? "").trim(), config }),
+      });
+      setRecords((current) => [saved.config, ...current]);
+      setModalOpen(false);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not save this configuration.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeConfig = async (record: GatewayRecord) => {
+    setError("");
+    try {
+      await apiRequest<{ config: GatewayRecord }>(`/api/gateway-configs/${encodeURIComponent(record.id)}`, { method: "DELETE" });
+      setRecords((current) => current.filter((saved) => saved.id !== record.id));
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not delete this configuration.");
+    }
+  };
+
+  return (
+    <>
+      <section className="gateway-workspace">
+        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on the configured gateway port passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. Saved listener, pool, and WAF policy records do not change the live runtime yet; HTTPS is not enabled." : scope === "network-security-group" ? "NSG rules are saved and audited but not applied to Azure or a host firewall." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
+        <div className={`gateway-layout ${scope === "load-balancer" ? "single" : ""}`}>
+          {scope !== "load-balancer" && <nav className="gateway-tabs" aria-label={scope === "edge-delivery" ? "Edge Delivery configuration tabs" : scope === "traffic-manager" ? "Traffic Manager configuration tabs" : scope === "network-security-group" ? "Network Security Group configuration tabs" : "Application Gateway configuration tabs"}>
+            {kinds.map(({ kind, label }) => (
+              <button key={kind} className={`gateway-tab ${selectedKind === kind ? "active" : ""}`} onClick={() => { setSelectedKind(kind); setSearch(""); setError(""); }} aria-current={selectedKind === kind ? "page" : undefined}>
+                {label}
+              </button>
+            ))}
+          </nav>}
+          <div className="panel gateway-panel">
+            <div className="gateway-toolbar">
+              <div className="gateway-title"><div className="gateway-heading-icon"><Layers3 size={17} /></div><div><h2>{scope === "load-balancer" ? "Load balancers" : scope === "edge-delivery" ? `Edge Delivery · ${sectionTitle}` : scope === "traffic-manager" ? `Traffic Manager · ${sectionTitle}` : scope === "network-security-group" ? `Network Security Groups · ${sectionTitle}` : sectionTitle}</h2><p>{definition.description}</p></div></div>
+              <div className="gateway-actions">
+                <label className="search-field gateway-search"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search..." aria-label="Search configurations" /></label>
+                {canWrite && <button className="button button-primary" onClick={() => setModalOpen(true)}><Plus size={15} /> Add {definition.label.toLowerCase()}</button>}
+                {!user && <button className="button button-primary" onClick={onSignIn}>Sign in to manage</button>}
+              </div>
+            </div>
+            {error && <div role="alert" className="policy-error">{error}</div>}
+            {!user ? (
+              <div className="policy-empty"><Layers3 size={22} /><strong>Sign in to view saved configurations</strong><span>{apiError || "Configuration records are available to authorized administrators."}</span><button className="button button-secondary" onClick={onSignIn}>Sign in</button></div>
+            ) : loading ? (
+              <div className="policy-empty"><span>Loading saved configurations…</span></div>
+            ) : (
+              <div className="table-scroll">
+                <table className="gateway-table">
+                  <thead><tr><th>NAME</th><th>CONFIGURATION</th><th>CREATED</th><th>STATUS</th><th /></tr></thead>
+                  <tbody>
+                    {visibleRecords.map((record) => (
+                      <tr key={record.id}>
+                        <td><strong className="policy-value">{record.name}</strong></td>
+                        <td className="policy-muted">{summarize(record)}</td>
+                        <td className="policy-muted">{new Date(record.created_at).toLocaleDateString()}</td>
+                        <td><span className="stored-badge"><i />Stored only</span></td>
+                        <td>{user && definitions[record.kind].roles.includes(user.role) && <button className="plain-icon-button delete-rule" aria-label={`Delete ${record.name}`} onClick={() => void removeConfig(record)}><Trash2 size={15} /></button>}</td>
+                      </tr>
+                    ))}
+                    {visibleRecords.length === 0 && <tr><td className="policy-no-rules" colSpan={5}>{search ? "No configurations match that search." : `No saved ${sectionTitle.toLowerCase()} yet.`}</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            {user && <div className="policy-footer"><span><ShieldCheck size={14} /> Signed in as {user.email} · {roleLabels[user.role]}</span><span>{visibleRecords.length} {definition.label.toLowerCase()}{visibleRecords.length === 1 ? "" : "s"}</span></div>}
+          </div>
+        </div>
+        {scope === "application-gateway" && selectedKind === "waf_policy" && <WafRuleCoverage />}
+        <div className="policy-guidance"><Check size={14} /><span>{scope === "load-balancer" ? "Load balancer policies are stored separately from Application Gateway listeners and routing rules." : scope === "edge-delivery" ? "Edge Delivery is a self-hosted configuration workspace inspired by Azure Front Door concepts. These saved policies do not provide a CDN or affect live traffic." : scope === "traffic-manager" ? "Traffic Manager records define DNS-routing intent only; no DNS records are published and no health checks or traffic steering run." : scope === "network-security-group" ? "NSG rules are saved and audited only; no Azure NSG or host firewall is changed." : "Load Balancers has its own separate navigation page and configuration records."}</span></div>
+      </section>
+      {modalOpen && <GatewayConfigModal
+        kind={selectedKind}
+        records={records}
+        saving={saving}
+        error={error}
+        onClose={() => setModalOpen(false)}
+        onSubmit={saveConfig}
+      />}
+    </>
+  );
+}
+
+function buildConfig(kind: GatewayKind, form: FormData): GatewayConfig {
+  const value = (name: string) => String(form.get(name) ?? "");
+  const number = (name: string) => Number(value(name));
+  const checkbox = (name: string) => value(name) === "true";
+  switch (kind) {
+    case "backend_pool": {
+      const targets = value("targets").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line): GatewayTarget => {
+        const [address, weightText, ...extras] = line.split(/\s+/);
+        const weight = weightText ? Number(weightText) : 1;
+        if (extras.length || !Number.isInteger(weight) || weight < 1 || weight > 100) {
+          throw new Error(`Use a backend address and optional weight from 1 to 100: ${line}`);
+        }
+        let url: URL;
+        try {
+          url = new URL(address.includes("://") ? address : `http://${address}`);
+        } catch {
+          throw new Error(`Invalid backend target: ${line}`);
+        }
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+          throw new Error(`Use a backend address and optional port only: ${line}`);
+        }
+        const protocol = url.protocol === "https:" ? "https" : "http";
+        const host = url.hostname.replace(/^\[|\]$/g, "");
+        const port = url.port ? Number(url.port) : protocol === "https" ? 443 : 80;
+        return { host, port, protocol, weight };
+      });
+      if (targets.length === 0) throw new Error("Enter at least one backend target.");
+      return { targets };
+    }
+    case "backend_setting":
+      return { protocol: value("protocol"), port: number("port"), connectionTimeoutSeconds: number("connectionTimeoutSeconds"), requestTimeoutSeconds: number("requestTimeoutSeconds"), cookieAffinity: checkbox("cookieAffinity") };
+    case "health_probe":
+      return { backendPoolName: value("backendPoolName"), protocol: value("protocol"), path: value("path"), intervalSeconds: number("intervalSeconds"), timeoutSeconds: number("timeoutSeconds"), unhealthyThreshold: number("unhealthyThreshold"), expectedStatusCode: number("expectedStatusCode") };
+    case "listener":
+      return { host: value("host"), protocol: value("protocol"), port: number("port"), ...(value("sslSettingName") ? { sslSettingName: value("sslSettingName") } : {}) };
+    case "routing_rule":
+      return { listenerName: value("listenerName"), pathPrefix: value("pathPrefix"), backendPoolName: value("backendPoolName"), backendSettingName: value("backendSettingName"), priority: number("priority") };
+    case "ssl_setting":
+      return { hostname: value("hostname"), certificateSecretRef: value("certificateSecretRef"), tlsMinimumVersion: value("tlsMinimumVersion") };
+    case "waf_policy":
+      return { mode: value("mode"), ruleset: value("ruleset"), anomalyThreshold: number("anomalyThreshold"), enabled: checkbox("enabled") };
+    case "load_balancer":
+      return { algorithm: value("algorithm"), backendPoolName: value("backendPoolName"), ...(value("healthProbeName") ? { healthProbeName: value("healthProbeName") } : {}), sessionPersistence: checkbox("sessionPersistence") };
+    case "edge_endpoint":
+      return { hostname: value("hostname"), enabled: checkbox("enabled") };
+    case "origin_group": {
+      const origins = value("origins").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line): GatewayTarget & { priority: number } => {
+        const [address, weightText, priorityText, ...extras] = line.split(/\s+/);
+        const weight = weightText ? Number(weightText) : 1;
+        const priority = priorityText ? Number(priorityText) : 1;
+        let url: URL;
+        try {
+          url = new URL(address);
+        } catch {
+          throw new Error(`Use an origin URL and optional weight and priority: ${line}`);
+        }
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash
+          || extras.length || !Number.isInteger(weight) || weight < 1 || weight > 100 || !Number.isInteger(priority) || priority < 1 || priority > 5) {
+          throw new Error(`Use an HTTP(S) origin URL followed by a weight (1–100) and priority (1–5): ${line}`);
+        }
+        const protocol = url.protocol === "https:" ? "https" : "http";
+        return { host: url.hostname.replace(/^\[|\]$/g, ""), port: url.port ? Number(url.port) : protocol === "https" ? 443 : 80, protocol, weight, priority };
+      });
+      if (!origins.length) throw new Error("Enter at least one origin.");
+      return {
+        origins,
+        probePath: value("probePath"),
+        probeIntervalSeconds: number("probeIntervalSeconds"),
+        sampleSize: number("sampleSize"),
+        successfulSamples: number("successfulSamples"),
+        latencySensitivityMs: number("latencySensitivityMs"),
+      };
+    }
+    case "edge_domain":
+      return { hostname: value("hostname"), endpointName: value("endpointName"), validationMethod: value("validationMethod") };
+    case "edge_tls":
+      return { domainName: value("domainName"), certificateSecretRef: value("certificateSecretRef"), minimumTlsVersion: value("minimumTlsVersion") };
+    case "edge_route":
+      return {
+        endpointName: value("endpointName"),
+        ...(value("domainName") ? { domainName: value("domainName") } : {}),
+        originGroupName: value("originGroupName"),
+        pathPatterns: value("pathPatterns").split(/\r?\n/).map((path) => path.trim()).filter(Boolean),
+        forwardingProtocol: value("forwardingProtocol"),
+        httpsRedirect: checkbox("httpsRedirect"),
+        compressionEnabled: checkbox("compressionEnabled"),
+      };
+    case "edge_rule_set":
+      return {
+        routeName: value("routeName"),
+        matchType: value("matchType"),
+        operator: value("operator"),
+        matchValue: value("matchValue"),
+        action: value("action"),
+        ...(value("actionValue") ? { actionValue: value("actionValue") } : {}),
+      };
+    case "edge_cache":
+      return {
+        routeName: value("routeName"),
+        behavior: value("behavior"),
+        queryStringParameters: value("queryStringParameters").split(",").map((parameter) => parameter.trim()).filter(Boolean),
+        defaultTtlSeconds: number("defaultTtlSeconds"),
+        compressionEnabled: checkbox("compressionEnabled"),
+      };
+    case "edge_waf":
+      return {
+        endpointName: value("endpointName"),
+        mode: value("mode"),
+        ruleset: value("ruleset"),
+        anomalyThreshold: number("anomalyThreshold"),
+        botProtection: checkbox("botProtection"),
+      };
+    case "traffic_profile":
+      return {
+        dnsName: value("dnsName"),
+        routingMethod: value("routingMethod"),
+        dnsTtlSeconds: number("dnsTtlSeconds"),
+        monitorProtocol: value("monitorProtocol"),
+        monitorPort: number("monitorPort"),
+        monitorPath: value("monitorPath"),
+        monitorIntervalSeconds: number("monitorIntervalSeconds"),
+        toleratedFailures: number("toleratedFailures"),
+      };
+    case "traffic_endpoint":
+      return {
+        profileName: value("profileName"),
+        endpointType: value("endpointType"),
+        target: value("target"),
+        priority: number("priority"),
+        weight: number("weight"),
+        ...(value("geographicLocation") ? { geographicLocation: value("geographicLocation") } : {}),
+        sourceCidrs: value("sourceCidrs").split(/\r?\n/).map((cidr) => cidr.trim()).filter(Boolean),
+        enabled: checkbox("enabled"),
+      };
+    case "network_security_group":
+      return {
+        resourceScope: value("resourceScope"),
+        ...(value("targetResource") ? { targetResource: value("targetResource") } : {}),
+      };
+    case "nsg_rule":
+      return {
+        networkSecurityGroupName: value("networkSecurityGroupName"),
+        direction: value("direction"),
+        priority: number("priority"),
+        protocol: value("protocol"),
+        sourceAddressPrefix: value("sourceAddressPrefix"),
+        sourcePortRange: value("sourcePortRange"),
+        destinationAddressPrefix: value("destinationAddressPrefix"),
+        destinationPortRange: value("destinationPortRange"),
+        action: value("action"),
+        ...(value("description") ? { description: value("description") } : {}),
+      };
+  }
+}
+
+function pluralize(label: string): string {
+  if (label.endsWith("y")) return `${label.slice(0, -1)}ies`;
+  if (label.endsWith("s")) return label;
+  return `${label}s`;
+}
+
+function summarize(record: GatewayRecord): string {
+  const config = record.config;
+  switch (record.kind) {
+    case "backend_pool": return `${(config.targets as GatewayTarget[] | undefined)?.length ?? 0} backend target(s)`;
+    case "backend_setting": return `${String(config.protocol).toUpperCase()} :${config.port} · ${config.requestTimeoutSeconds}s request timeout`;
+    case "health_probe": return `${String(config.protocol).toUpperCase()} ${config.path} · pool ${config.backendPoolName}`;
+    case "listener": return `${String(config.protocol).toUpperCase()}://${config.host}:${config.port}${config.sslSettingName ? ` · SSL ${config.sslSettingName}` : ""}`;
+    case "routing_rule": return `${config.listenerName} · ${config.pathPrefix} → ${config.backendPoolName} · priority ${config.priority}`;
+    case "ssl_setting": return `${config.hostname} · TLS ${config.tlsMinimumVersion} · secret reference`;
+    case "waf_policy": return `${config.mode} · ${config.ruleset} · ${config.enabled ? "enabled in saved policy" : "disabled in saved policy"}`;
+    case "load_balancer": return `${String(config.algorithm).replace(/_/g, " ")} · pool ${config.backendPoolName}${config.healthProbeName ? ` · probe ${config.healthProbeName}` : ""}`;
+    case "edge_endpoint": return `${config.hostname} · ${config.enabled ? "enabled in saved policy" : "disabled in saved policy"}`;
+    case "origin_group": return `${(config.origins as GatewayTarget[] | undefined)?.length ?? 0} origin(s) · ${config.probePath} health probe`;
+    case "edge_domain": return `${config.hostname} · endpoint ${config.endpointName} · ${String(config.validationMethod).replace(/_/g, " ")}`;
+    case "edge_tls": return `${config.domainName} · TLS ${config.minimumTlsVersion} · secret reference`;
+    case "edge_route": return `${config.endpointName} · ${String(config.pathPatterns).replace(/,/g, ", ")} → ${config.originGroupName}`;
+    case "edge_rule_set": return `${config.routeName} · ${config.matchType} ${config.operator} · ${config.action}`;
+    case "edge_cache": return `${config.routeName} · ${config.behavior} · TTL ${config.defaultTtlSeconds}s`;
+    case "edge_waf": return `${config.endpointName} · ${config.mode} · ${config.ruleset}`;
+    case "traffic_profile": return `${config.dnsName} · ${String(config.routingMethod).replace(/_/g, " ")} · TTL ${config.dnsTtlSeconds}s · ${config.monitorProtocol}:${config.monitorPort}${config.monitorPath}`;
+    case "traffic_endpoint": return `${config.target} · ${config.endpointType} · priority ${config.priority} · weight ${config.weight}${config.geographicLocation ? ` · ${config.geographicLocation}` : ""}`;
+    case "network_security_group": return `${config.resourceScope}${config.targetResource ? ` · ${config.targetResource}` : " · not associated"}`;
+    case "nsg_rule": return `${config.direction} · ${String(config.protocol).toUpperCase()} · ${config.sourceAddressPrefix}:${config.sourcePortRange} → ${config.destinationAddressPrefix}:${config.destinationPortRange} · ${config.action} · priority ${config.priority}`;
+  }
+}
+
+function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit }: {
+  kind: GatewayKind;
+  records: GatewayRecord[];
+  saving: boolean;
+  error: string;
+  onClose: () => void;
+  onSubmit: (data: FormData) => Promise<void>;
+}) {
+  const definition = definitions[kind];
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="modal-card gateway-modal" role="dialog" aria-modal="true" aria-labelledby="gateway-modal-title">
+        <div className="modal-heading"><div><div className="modal-icon"><Layers3 size={17} /></div><h2 id="gateway-modal-title">Add {definition.label.toLowerCase()}</h2><p>{definition.description}</p></div><button className="plain-icon-button" aria-label="Close" onClick={onClose}>×</button></div>
+        <form onSubmit={(event) => { event.preventDefault(); void onSubmit(new FormData(event.currentTarget)); }}>
+          <label className="form-label">Name<input required name="name" maxLength={100} placeholder={`e.g. Production ${definition.label}`} autoFocus /></label>
+          <div className="gateway-form-fields">
+            {definition.fields.map((field) => {
+              const referenceOptions = field.referenceKind ? records.filter((record) => record.kind === field.referenceKind) : [];
+              return <label className={`form-label ${field.type === "checkbox" ? "checkbox-field" : ""}`} key={field.name}>
+                {field.type === "checkbox"
+                  ? <><input type="checkbox" name={field.name} value="true" />{field.label}</>
+                  : <>{field.label}
+                    {field.type === "select" ? <select name={field.name} required={!field.label.includes("optional")} defaultValue={field.referenceKind ? "" : field.options?.[0]?.value}>
+                      {field.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                      {field.referenceKind && <><option value="">{referenceOptions.length ? "Select a saved item" : `Save a ${field.referenceKind.replace(/_/g, " ")} first`}</option>{referenceOptions.map((record) => <option key={record.id} value={record.name}>{record.name}</option>)}</>}
+                    </select>
+                      : field.type === "textarea"
+                        ? <textarea name={field.name} required={!field.label.includes("optional")} placeholder={field.placeholder} rows={4} />
+                        : <input name={field.name} type={field.type} required={!field.label.includes("optional")} min={field.min} max={field.max} maxLength={field.type === "text" ? 253 : undefined} placeholder={field.placeholder} />}</>}
+              </label>;
+            })}
+          </div>
+          {kind === "backend_pool" && <p className="gateway-field-help">Use one host:port per line. Add an optional space and weight (1–100) for weighted round robin. HTTPS is supported.</p>}
+          {kind === "origin_group" && <p className="gateway-field-help">Use one HTTP(S) URL per line, followed by optional weight (1–100) and priority (1–5; 1 is highest).</p>}
+          {kind === "edge_rule_set" && <p className="gateway-field-help">Actions use fixed, validated fields only; scripts and arbitrary header commands are not supported.</p>}
+          {kind === "traffic_endpoint" && <p className="gateway-field-help">Geographic profiles require a location; subnet profiles require at least one source CIDR. Other routing methods ignore those optional selectors.</p>}
+          {kind === "nsg_rule" && <p className="gateway-field-help">Address selectors accept * or one IP/CIDR. Port selectors accept *, one port, or an inclusive range. Priorities must be unique within the selected NSG.</p>}
+          {kind === "ssl_setting" && <div className="form-note"><AlertTriangle size={15} /><span>Enter a secret-store reference only. Do not paste or upload private keys in this form.</span></div>}
+          {kind === "edge_tls" && <div className="form-note"><AlertTriangle size={15} /><span>Enter a secret-store reference only. Do not paste or upload private keys in this form.</span></div>}
+          {kind === "waf_policy" && <div className="form-note"><AlertTriangle size={15} /><span>The local OWASP CRS runtime enforces its bundled rules. This saved policy does not alter runtime settings yet. Microsoft-specific ThreatIntel web-shell rules are not part of OWASP CRS.</span></div>}
+          {kind === "edge_waf" && <div className="form-note"><AlertTriangle size={15} /><span>This saves edge WAF intent only; no WAF rules are currently loaded or enforced.</span></div>}
+          {error && <div role="alert" className="policy-error">{error}</div>}
+          <div className="form-note"><AlertTriangle size={15} /><span>Saved configurations are audited but are <strong>not deployed to live traffic</strong>.</span></div>
+          <div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary" disabled={saving}>{saving ? "Saving…" : "Save configuration"}</button></div>
+        </form>
+      </section>
+    </div>
+  );
+}
+
+function WafRuleCoverage() {
+  return (
+    <div className="panel waf-rule-groups">
+      <div className="waf-rule-groups-heading">
+        <div><strong>Live local runtime rule coverage</strong><p>OWASP Core Rule Set 4.32 · prevention mode</p></div>
+        <span>ModSecurity WAF</span>
+      </div>
+      <table>
+        <thead><tr><th>Rule group</th><th>Protection</th><th>Status</th></tr></thead>
+        <tbody>{wafRuleGroups.map(([group, protection, supported]) => (
+          <tr key={group}><td>{group}</td><td>{protection}</td><td><span className={`waf-group-status ${supported ? "active" : "unavailable"}`}>{supported ? "Included in CRS" : "Not included"}</span></td></tr>
+        ))}</tbody>
+      </table>
+      <p className="waf-rule-group-note">Rule-group names describe protection families; Microsoft-specific ThreatIntel rules require a separate managed ruleset.</p>
+    </div>
+  );
+}
