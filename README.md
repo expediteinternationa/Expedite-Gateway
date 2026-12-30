@@ -38,9 +38,9 @@ Open `http://localhost:5173` for the development preview. This bypasses the WAF.
 docker compose up --build -d
 ```
 
-The UI is served through the local WAF at `https://localhost` by default. The gateway binds host ports 80 and 443 to loopback only; HTTP redirects to HTTPS. The frontend, API, and database remain internal to the Compose network. The OWASP image generates a self-signed certificate for initial testing, so browsers show a certificate warning.
+The UI is served through the WAF at `https://localhost` by default. The gateway binds host ports 80 and 443 on all interfaces; HTTP redirects to HTTPS. The frontend, API, and database remain internal to the Compose network. The OWASP image generates a self-signed certificate for initial testing, so browsers show a certificate warning.
 
-To allow public-IP access, update the server's `.env`: set `GATEWAY_BIND=0.0.0.0`, `APP_ORIGIN=https://34.66.182.248`, and `COOKIE_SECURE=true`. Ensure both the server firewall and cloud firewall allow inbound TCP ports 80 and 443, then recreate the services. The direct-IP certificate is self-signed and not trusted by browsers; use a trusted certificate valid for the IP (or a domain) before production use. Never enter credentials over plain HTTP. Do not expose port 8080 directly, as that bypasses the WAF.
+For public-IP access, set `APP_ORIGIN=https://34.66.182.248` and `COOKIE_SECURE=true` in the server's `.env`. Ensure both the server firewall and cloud firewall allow inbound TCP ports 80 and 443, then recreate the services. The direct-IP certificate is self-signed and not trusted by browsers; use a trusted certificate valid for the IP (or a domain) before production use. Never enter credentials over plain HTTP. Do not expose port 8080 directly, as that bypasses the WAF.
 
 For an existing `.env`, replace the previous `APP_ORIGIN=http://localhost:8080` value with the browser-facing HTTPS origin before recreating the services. The old frontend host port is no longer published.
 
