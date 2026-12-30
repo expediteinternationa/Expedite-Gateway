@@ -25,24 +25,26 @@ npm install --prefix frontend
 npm run dev
 ```
 
-Open `http://localhost:5173` for the development preview. This bypasses the WAF. For the integrated Docker deployment, open `http://localhost` through the local WAF.
+Open `http://localhost:5173` for the development preview. This bypasses the WAF. For the integrated Docker deployment, open `https://localhost` through the local WAF; the initial self-signed certificate will show a browser warning.
 
 ## Run the Phase 1 services with Docker Compose
 
 1. Copy `.env.example` to `.env`.
 2. Replace `POSTGRES_PASSWORD` and `JWT_SECRET` with unique random values. Use a hexadecimal value for `POSTGRES_PASSWORD` so it is safe in the internal PostgreSQL connection URL. Do not commit `.env`.
-3. `APP_ORIGIN` must match the browser-facing gateway origin. HTTPS is not enabled in this initial runtime.
+3. `APP_ORIGIN` must match the browser-facing HTTPS origin and `COOKIE_SECURE=true`.
 4. Start the services:
 
 ```powershell
 docker compose up --build -d
 ```
 
-The UI is served through the local WAF at `http://localhost` by default. The gateway binds host port 80 to loopback only; the frontend, API, and database remain internal to the Compose network. Set `GATEWAY_HTTP_PORT` if port 80 is already in use, and update `APP_ORIGIN` to the matching origin. Keep the HTTP-only runtime on loopback; do not expose login traffic to an untrusted network.
+The UI is served through the local WAF at `https://localhost` by default. The gateway binds host ports 80 and 443 to loopback only; HTTP redirects to HTTPS. The frontend, API, and database remain internal to the Compose network. The OWASP image generates a self-signed certificate for initial testing, so browsers show a certificate warning.
 
-For an existing `.env`, update `APP_ORIGIN` from the previous `http://localhost:8080` value to `http://localhost` before recreating the services. The old frontend host port is no longer published so it cannot bypass the WAF.
+To allow public-IP access, update the server's `.env`: set `GATEWAY_BIND=0.0.0.0`, `APP_ORIGIN=https://34.66.182.248`, and `COOKIE_SECURE=true`. Ensure both the server firewall and cloud firewall allow inbound TCP ports 80 and 443, then recreate the services. The direct-IP certificate is self-signed and not trusted by browsers; use a trusted certificate valid for the IP (or a domain) before production use. Never enter credentials over plain HTTP. Do not expose port 8080 directly, as that bypasses the WAF.
 
-The initial gateway origin is `frontend:8080`, the Expedite Gateway UI. The WAF runtime uses OWASP CRS 4.32 in prevention mode and includes the standard CRS protections for SQLi, XSS, LFI/RFI, RCE, PHP, Node.js, protocol enforcement/attacks, HTTP methods, and session fixation. `MS-ThreatIntel-WebShells` is Microsoft-specific and is not included in OWASP CRS. HTTPS is intentionally not exposed yet; add a real certificate/key and HTTPS listener before enabling port 443. Do not expose port 8080 directly as that would bypass the WAF. Inspect gateway access/WAF events with `docker compose logs -f waf-gateway`.
+For an existing `.env`, replace the previous `APP_ORIGIN=http://localhost:8080` value with the browser-facing HTTPS origin before recreating the services. The old frontend host port is no longer published.
+
+The initial gateway origin is `frontend:8080`, the Expedite Gateway UI. The WAF runtime uses OWASP CRS 4.32 in prevention mode and includes the standard CRS protections for SQLi, XSS, LFI/RFI, RCE, PHP, Node.js, protocol enforcement/attacks, HTTP methods, and session fixation. `MS-ThreatIntel-WebShells` is Microsoft-specific and is not included in OWASP CRS. Inspect gateway access/WAF events with `docker compose logs -f waf-gateway`.
 
 On a new database volume, Compose initializes the policy tables and gateway configuration table from migrations `002-network-policies.sql` through `007-monitoring-events.sql`. For an existing database, apply each migration that has not already been applied.
 
@@ -116,10 +118,10 @@ Monitoring is an Azure Monitor–inspired local workspace; it does not connect t
 
 To enable log ingestion, generate a random token (for example, `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`), put it in `LOG_INGEST_TOKEN` in `.env`, then recreate the API service with `docker compose up -d --force-recreate backend`. Keep the token secret and provide it only to trusted log shippers. The ingest endpoint accepts batches of up to 100 events. Each event includes a `source` (`nginx`, `haproxy`, `bunkerweb`, or `other`), `component` (`application_gateway`, `nsg`, `waf`, or `front_door`), `eventType` (`request`, `flow`, `waf`, or `system`), and `action` (`allowed`, `blocked`, `detected`, `routed`, `denied`, or `unknown`). Optional fields include IP addresses, ports, protocol, request URI, status code, message, resource name, and ISO timestamp. Sensitive URL query values and common credential patterns in messages are redacted during ingestion.
 
-Example request (replace the token placeholder locally; do not commit it):
+Example request for the local self-signed test certificate (replace the token placeholder locally; `-k` is for testing only, do not use it with a production certificate):
 
 ```powershell
-curl.exe -X POST http://localhost/api/monitoring/ingest `
+curl.exe -k -X POST https://localhost/api/monitoring/ingest `
   -H "Content-Type: application/json" `
   -H "X-Log-Ingest-Token: <your-log-ingest-token>" `
   --data-raw '[{"source":"nginx","component":"application_gateway","eventType":"request","action":"allowed","sourceIp":"192.0.2.10","destinationPort":443,"protocol":"https","requestUri":"/health","statusCode":200}]'
