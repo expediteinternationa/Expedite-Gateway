@@ -63,7 +63,7 @@ services:
     restart: unless-stopped
 
   waf-gateway:
-    image: owasp/modsecurity-crs:4.32.0-nginx-alpine
+    image: owasp/modsecurity-crs:4.32.0-nginx-202612290212
     environment:
       BACKEND: http://frontend:8080
       PORT: 8080
