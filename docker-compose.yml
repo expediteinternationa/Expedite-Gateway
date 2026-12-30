@@ -1,0 +1,99 @@
+services:
+  database:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: expedite_gateway
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - gateway-data:/var/lib/postgresql/data
+      - ./database/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ./database/migrations/002-network-policies.sql:/docker-entrypoint-initdb.d/002-network-policies.sql:ro
+      - ./database/migrations/003-gateway-configs.sql:/docker-entrypoint-initdb.d/003-gateway-configs.sql:ro
+      - ./database/migrations/004-edge-delivery.sql:/docker-entrypoint-initdb.d/004-edge-delivery.sql:ro
+      - ./database/migrations/005-traffic-manager.sql:/docker-entrypoint-initdb.d/005-traffic-manager.sql:ro
+      - ./database/migrations/006-network-security-groups.sql:/docker-entrypoint-initdb.d/006-network-security-groups.sql:ro
+      - ./database/migrations/007-monitoring-events.sql:/docker-entrypoint-initdb.d/007-monitoring-events.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d expedite_gateway"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+      DATABASE_URL: postgresql://gateway:${POSTGRES_PASSWORD}@database:5432/expedite_gateway
+      DATABASE_SSL: "false"
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      APP_ORIGIN: ${APP_ORIGIN:-https://localhost}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      LOG_INGEST_TOKEN: ${LOG_INGEST_TOKEN:-}
+    depends_on:
+      database:
+        condition: service_healthy
+    expose:
+      - "3001"
+    restart: unless-stopped
+
+  admin-bootstrap:
+    build:
+      context: ./backend
+    profiles: ["bootstrap"]
+    command: ["node", "dist/scripts/create-admin.js"]
+    environment:
+      DATABASE_URL: postgresql://gateway:${POSTGRES_PASSWORD}@database:5432/expedite_gateway
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    depends_on:
+      database:
+        condition: service_healthy
+
+  admin-reset:
+    build:
+      context: ./backend
+    profiles: ["admin-reset"]
+    command: ["npm", "run", "reset-admin"]
+    environment:
+      DATABASE_URL: postgresql://gateway:${POSTGRES_PASSWORD}@database:5432/expedite_gateway
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    depends_on:
+      database:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+    expose:
+      - "8080"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  waf-gateway:
+    image: owasp/modsecurity-crs:4.32.0-nginx-202612290212
+    environment:
+      BACKEND: http://frontend:8080
+      PORT: 8080
+      MODSEC_RULE_ENGINE: "On"
+      MODSEC_AUDIT_ENGINE: "RelevantOnly"
+      MODSEC_AUDIT_LOG: /dev/stdout
+      MODSEC_AUDIT_LOG_FORMAT: "JSON"
+      SERVER_TOKENS: "off"
+      NGINX_ALWAYS_TLS_REDIRECT: "on"
+      SSL_PORT: "8443"
+      SSL_REDIRECT_PORT: "443"
+    ports:
+      - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_HTTP_PORT:-80}:8080"
+      - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_HTTPS_PORT:-443}:8443"
+    depends_on:
+      - frontend
+    restart: unless-stopped
+
+volumes:
+  gateway-data:
