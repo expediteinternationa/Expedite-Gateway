@@ -18,6 +18,7 @@ services:
       - ./database/migrations/009-url-filter-rules.sql:/docker-entrypoint-initdb.d/009-url-filter-rules.sql:ro
       - ./database/migrations/010-load-balancer-rules.sql:/docker-entrypoint-initdb.d/010-load-balancer-rules.sql:ro
       - ./database/migrations/011-api-management.sql:/docker-entrypoint-initdb.d/011-api-management.sql:ro
+      - ./database/migrations/012-nsg-deployments.sql:/docker-entrypoint-initdb.d/012-nsg-deployments.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gateway -d expedite_gateway"]
       interval: 10s
@@ -34,10 +35,11 @@ services:
       - ./database/migrations/009-url-filter-rules.sql:/migrations/009-url-filter-rules.sql:ro
       - ./database/migrations/010-load-balancer-rules.sql:/migrations/010-load-balancer-rules.sql:ro
       - ./database/migrations/011-api-management.sql:/migrations/011-api-management.sql:ro
+      - ./database/migrations/012-nsg-deployments.sql:/migrations/012-nsg-deployments.sql:ro
     depends_on:
       database:
         condition: service_healthy
-    command: ["sh", "-c", "psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/008-user-management.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/009-url-filter-rules.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/010-load-balancer-rules.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/011-api-management.sql"]
+    command: ["sh", "-c", "psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/008-user-management.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/009-url-filter-rules.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/010-load-balancer-rules.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/011-api-management.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/012-nsg-deployments.sql"]
     restart: "no"
 
   backend:
@@ -52,6 +54,8 @@ services:
       APP_ORIGIN: ${APP_ORIGIN:-https://localhost}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       LOG_INGEST_TOKEN: ${LOG_INGEST_TOKEN:-}
+      NSG_ENFORCER_URL: http://nsg-enforcer:3002
+      NSG_ENFORCER_TOKEN: ${JWT_SECRET:?Set JWT_SECRET in .env}
     depends_on:
       database:
         condition: service_healthy
@@ -92,16 +96,45 @@ services:
   frontend:
     build:
       context: ./frontend
+    networks:
+      - default
+      - nsg-private
     expose:
       - "8080"
     depends_on:
       - backend
     restart: unless-stopped
 
+  nsg-enforcer:
+    build:
+      context: ./backend
+    command: ["node", "dist/src/nsgEnforcer.js"]
+    environment:
+      PORT: 3002
+      UPSTREAM_URL: http://frontend:8080
+      NSG_POLICY_SOURCE_URL: http://backend:3001/internal/nsg-policies
+      NSG_ENFORCER_TOKEN: ${JWT_SECRET:?Set JWT_SECRET in .env}
+    expose:
+      - "3002"
+    depends_on:
+      backend:
+        condition: service_started
+      frontend:
+        condition: service_started
+    networks:
+      - default
+      - nsg-private
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
   waf-gateway:
     image: owasp/modsecurity-crs:4.32.0-nginx-202612290212
     environment:
-      BACKEND: http://frontend:8080
+      BACKEND: http://nsg-enforcer:3002
       PORT: 8080
       MODSEC_RULE_ENGINE: "On"
       MODSEC_AUDIT_ENGINE: "RelevantOnly"
@@ -115,8 +148,16 @@ services:
       - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_HTTP_PORT:-80}:8080"
       - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_HTTPS_PORT:-443}:8443"
     depends_on:
-      - frontend
+      nsg-enforcer:
+        condition: service_healthy
+    networks:
+      - nsg-private
     restart: unless-stopped
 
 volumes:
   gateway-data:
+
+networks:
+  default: {}
+  nsg-private:
+    internal: true

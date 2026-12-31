@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, Layers3, LockKeyhole, Pencil, Plus, Search, ShieldCheck, ToggleLeft, ToggleRight, Trash2 } from "lucide-react";
 import { ApiError, apiRequest, type SessionUser } from "./api";
 import { hasModulePermission, permissionForGatewayKind } from "./permissions";
@@ -34,7 +34,7 @@ type GatewayKind =
   | "url_rule";
 type WafCustomRule = { name: string; address: string; operator: "contains" | "does_not_contain"; action: "allow" | "block" };
 type GatewayConfig = Record<string, string | number | boolean | GatewayTarget[] | WafCustomRule[] | string[] | undefined>;
-type GatewayTarget = { name?: string; host: string; port: number; protocol: "http" | "https" | "tcp"; weight: number };
+type GatewayTarget = { name?: string; host: string; port: number; protocol: "http" | "https" | "tcp"; weight: number; basePath?: string };
 type GatewayRecord = { id: string; kind: GatewayKind; name: string; config: GatewayConfig; created_at: string };
 type GatewayUser = SessionUser | null;
 type BackendHealthRecord = {
@@ -64,6 +64,33 @@ type NsgRulePreview = {
   priority: number;
   enabled: boolean;
   description?: string;
+};
+type NsgDeploymentRecord = {
+  id: string;
+  action: "apply" | "rollback" | "deactivate";
+  status: "pending" | "applying" | "applied" | "failed";
+  error?: string | null;
+  rollback_of?: string | null;
+  created_at: string;
+  applied_at?: string | null;
+};
+type NsgDeploymentState = {
+  status: "pending" | "applying" | "applied" | "failed";
+  active_deployment_id: string | null;
+};
+type NsgPolicyPreview = {
+  valid: boolean;
+  errors: string[];
+  confirmationHash: string;
+  summary: {
+    groupName: string;
+    scope: string;
+    defaultAction: "allow" | "deny";
+    ipRuleCount: number;
+    enabledIpRuleCount: number;
+    urlRuleCount: number;
+    enabledUrlRuleCount: number;
+  };
 };
 type Field = { name: string; label: string; type: "text" | "number" | "select" | "textarea" | "checkbox"; placeholder?: string; min?: number; max?: number; maxLength?: number; defaultValue?: string | number | boolean; options?: { value: string; label: string }[]; referenceKind?: GatewayKind };
 
@@ -146,16 +173,17 @@ function isGatewayTarget(value: unknown): value is GatewayTarget {
     && typeof target.port === "number"
     && (target.protocol === "http" || target.protocol === "https" || target.protocol === "tcp")
     && typeof target.weight === "number"
+    && (target.basePath === undefined || typeof target.basePath === "string")
     && (target.name === undefined || typeof target.name === "string");
 }
 
 function formatBackendTargets(targets: GatewayTarget[]): string {
   return targets.map((target) => {
     const host = target.host.includes(":") ? `[${target.host}]` : target.host;
-    const protocol = target.protocol === "http" ? "" : `${target.protocol}://`;
+    const protocol = target.protocol === "http" && !target.basePath ? "" : `${target.protocol}://`;
     const name = target.name ? `${target.name} | ` : "";
     const weight = target.weight > 1 ? ` ${target.weight}` : "";
-    return `${name}${protocol}${host}:${target.port}${weight}`;
+    return `${name}${protocol}${host}:${target.port}${target.basePath ?? ""}${weight}`;
   }).join("\n");
 }
 
@@ -251,7 +279,7 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
     roles: ["super_admin", "network_admin"],
     fields: [
       { name: "algorithm", label: "Algorithm", type: "select", options: [{ value: "round_robin", label: "Round robin" }, { value: "least_connections", label: "Least connections" }, { value: "weighted_round_robin", label: "Weighted round robin" }] },
-      { name: "targets", label: "Backend targets (one per line)", type: "textarea", placeholder: "10.0.0.11:8080\n10.0.0.12:8080" },
+      { name: "targets", label: "Backend targets (one per line)", type: "textarea", placeholder: "https://app-a.example.com/api 2\nhttp://10.0.0.12:8080\nName | tcp://10.0.0.13:9000 3" },
     ],
   },
   load_balancer_rule: {
@@ -473,12 +501,12 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
   },
   network_security_group: {
     label: "Network security group",
-    description: "Choose host and Docker enforcement scope and a default action for unmatched traffic.",
+    description: "Configure the protected gateway ingress and its default action for unmatched requests.",
     endpoint: "/api/gateway-configs",
     roles: ["super_admin", "network_admin"],
     fields: [
-      { name: "resourceScope", label: "Enforcement scope", type: "select", defaultValue: "host_and_docker", options: [{ value: "host_and_docker", label: "Host + Docker networks" }, { value: "host", label: "Host firewall" }, { value: "docker_network", label: "Docker network" }] },
-      { name: "targetResource", label: "Docker network or target (optional)", type: "text", placeholder: "e.g. expedite-gateway_default" },
+      { name: "resourceScope", label: "Enforcement scope", type: "select", defaultValue: "gateway_ingress", options: [{ value: "gateway_ingress", label: "WAF gateway ingress (HTTP/HTTPS)" }] },
+      { name: "targetResource", label: "Target note (optional)", type: "text", placeholder: "e.g. public Expedite Gateway" },
       { name: "defaultAction", label: "Default action for unmatched traffic", type: "select", defaultValue: "deny", options: [{ value: "deny", label: "Deny (recommended)" }, { value: "allow", label: "Allow" }] },
     ],
   },
@@ -490,7 +518,7 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
     fields: [
       { name: "networkSecurityGroupName", label: "Network security group", type: "select", referenceKind: "network_security_group" },
       { name: "direction", label: "Direction", type: "select", options: [{ value: "inbound", label: "Inbound" }, { value: "outbound", label: "Outbound" }] },
-      { name: "priority", label: "Priority (100–4096; lower runs first)", type: "number", min: 100, max: 4096, placeholder: "100" },
+      { name: "priority", label: "Priority (lower runs first)", type: "number", min: 1, max: Number.MAX_SAFE_INTEGER, placeholder: "100" },
       { name: "protocol", label: "Protocol", type: "select", options: [{ value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }, { value: "any", label: "Any" }] },
       { name: "sourceAddressPrefix", label: "Source IP/CIDR or *", type: "text", placeholder: "203.0.113.0/24 or *" },
       { name: "sourcePortRange", label: "Source port or range", type: "text", placeholder: "* or 1024-65535" },
@@ -509,9 +537,9 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
     fields: [
       { name: "networkSecurityGroupName", label: "Network security group", type: "select", referenceKind: "network_security_group" },
       { name: "direction", label: "Direction", type: "select", options: [{ value: "inbound", label: "Inbound" }, { value: "outbound", label: "Outbound" }] },
-      { name: "priority", label: "Priority (100–4096; lower runs first)", type: "number", min: 100, max: 4096, placeholder: "100" },
-      { name: "matchType", label: "Match type", type: "select", options: [{ value: "hostname", label: "Hostname / domain" }, { value: "url", label: "Full URL" }] },
-      { name: "matchValue", label: "Hostname or URL", type: "text", maxLength: 2048, placeholder: "example.com or https://example.com/path" },
+      { name: "priority", label: "Priority (lower runs first)", type: "number", min: 1, max: Number.MAX_SAFE_INTEGER, placeholder: "100" },
+      { name: "matchType", label: "Match type", type: "select", options: [{ value: "hostname", label: "Exact hostname" }, { value: "wildcard", label: "Wildcard subdomain" }, { value: "url", label: "Exact URL" }, { value: "path", label: "Path pattern" }] },
+      { name: "matchValue", label: "Hostname, URL, or path pattern", type: "text", maxLength: 2048, placeholder: "example.com, *.example.com, https://example.com/path, or /admin/*" },
       { name: "action", label: "Action", type: "select", options: [{ value: "allow", label: "Allow" }, { value: "block", label: "Block" }] },
       { name: "description", label: "Description (optional)", type: "text", placeholder: "Reason for this URL rule" },
       { name: "enabled", label: "Enabled", type: "checkbox", defaultValue: true },
@@ -553,6 +581,13 @@ export function GatewayWorkspace({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<GatewayRecord | null>(null);
   const [showBackendHealth, setShowBackendHealth] = useState(false);
+  const [selectedNsgName, setSelectedNsgName] = useState("");
+  const [selectedRuleIds, setSelectedRuleIds] = useState<string[]>([]);
+  const [draggedRuleId, setDraggedRuleId] = useState<string | null>(null);
+  const [nsgDeploymentState, setNsgDeploymentState] = useState<NsgDeploymentState | null>(null);
+  const [nsgDeployments, setNsgDeployments] = useState<NsgDeploymentRecord[]>([]);
+  const [nsgPreview, setNsgPreview] = useState<NsgPolicyPreview | null>(null);
+  const [loadingNsgState, setLoadingNsgState] = useState(false);
   useEffect(() => {
     setSelectedKind(defaultKind);
     setSearch("");
@@ -570,6 +605,41 @@ export function GatewayWorkspace({
   const selectedModule = permissionForGatewayKind(selectedKind);
   const canRead = hasModulePermission(user, selectedModule, "read");
   const canWrite = hasModulePermission(user, selectedModule, "operate");
+  const nsgGroups = useMemo(() => records.filter((record) => record.kind === "network_security_group"), [records]);
+  const selectedNsgGroup = nsgGroups.find((record) => record.name === selectedNsgName);
+
+  useEffect(() => {
+    if (scope !== "network-security-group") return;
+    if (!nsgGroups.some((record) => record.name === selectedNsgName)) {
+      setSelectedNsgName(nsgGroups[0]?.name ?? "");
+    }
+  }, [nsgGroups, scope, selectedNsgName]);
+
+  const refreshNsgDeployment = useCallback(async (groupId: string) => {
+    setLoadingNsgState(true);
+    try {
+      const state = await apiRequest<{ state: NsgDeploymentState; deployments: NsgDeploymentRecord[] }>(
+        `/api/network-security-groups/${encodeURIComponent(groupId)}/deployments`,
+      );
+      setNsgDeploymentState(state.state);
+      setNsgDeployments(state.deployments);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not load NSG deployment status.");
+    } finally {
+      setLoadingNsgState(false);
+    }
+  }, [onSessionExpired]);
+
+  useEffect(() => {
+    setSelectedRuleIds([]);
+    if (scope !== "network-security-group" || !user || !selectedNsgGroup) {
+      setNsgDeploymentState(null);
+      setNsgDeployments([]);
+      return;
+    }
+    void refreshNsgDeployment(selectedNsgGroup.id);
+  }, [refreshNsgDeployment, scope, selectedNsgGroup?.id, user]);
 
   useEffect(() => {
     if (!user) {
@@ -599,13 +669,18 @@ export function GatewayWorkspace({
   const visibleRecords = useMemo(() => {
     const filtered = records
       .filter((record) => record.kind === selectedKind)
+      .filter((record) => (selectedKind !== "nsg_rule" && selectedKind !== "url_rule")
+        || !selectedNsgName
+        || record.config.networkSecurityGroupName === selectedNsgName)
       .filter((record) => `${record.name} ${summarize(record)}`.toLowerCase().includes(search.toLowerCase()));
     return selectedKind === "nsg_rule" || selectedKind === "url_rule"
-      ? filtered.sort((left, right) => Number(left.config.priority) - Number(right.config.priority))
+      ? filtered.sort((left, right) => Number(left.config.priority) - Number(right.config.priority)
+        || left.created_at.localeCompare(right.created_at)
+        || left.id.localeCompare(right.id))
       : selectedKind === "load_balancer_rule"
         ? filtered.sort((left, right) => Number(left.config.frontendPort) - Number(right.config.frontendPort))
         : filtered;
-  }, [records, search, selectedKind]);
+  }, [records, search, selectedKind, selectedNsgName]);
 
   const saveConfig = async (form: FormData) => {
     let config: GatewayConfig;
@@ -626,6 +701,11 @@ export function GatewayWorkspace({
       setRecords((current) => editingRecord
         ? current.map((record) => record.id === saved.config.id ? saved.config : record)
         : [saved.config, ...current]);
+      if ((saved.config.kind === "nsg_rule" || saved.config.kind === "url_rule")
+        && typeof saved.config.config.networkSecurityGroupName === "string") {
+        const group = nsgGroups.find((record) => record.name === saved.config.config.networkSecurityGroupName);
+        if (group) void refreshNsgDeployment(group.id);
+      }
       setModalOpen(false);
       setEditingRecord(null);
     } catch (cause) {
@@ -645,6 +725,7 @@ export function GatewayWorkspace({
         body: JSON.stringify({ name: record.name, config }),
       });
       setRecords((current) => current.map((saved) => saved.id === record.id ? result.config : saved));
+      if (selectedNsgGroup) void refreshNsgDeployment(selectedNsgGroup.id);
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
       setError(cause instanceof Error ? cause.message : "Could not update this rule.");
@@ -652,10 +733,17 @@ export function GatewayWorkspace({
   };
 
   const removeConfig = async (record: GatewayRecord) => {
+    const warning = record.kind === "network_security_group"
+      ? `Delete NSG ${record.name}? Active policies must be deactivated first.`
+      : `Delete ${record.name}?`;
+    if (!window.confirm(warning)) return;
     setError("");
     try {
       await apiRequest<{ config: GatewayRecord }>(`/api/gateway-configs/${encodeURIComponent(record.id)}`, { method: "DELETE" });
       setRecords((current) => current.filter((saved) => saved.id !== record.id));
+      if (selectedNsgGroup && (record.kind === "nsg_rule" || record.kind === "url_rule")) {
+        void refreshNsgDeployment(selectedNsgGroup.id);
+      }
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
       setError(cause instanceof Error ? cause.message : "Could not delete this configuration.");
@@ -683,16 +771,164 @@ export function GatewayWorkspace({
     }
   };
 
-  const nsgRules = records.filter((record) => record.kind === "nsg_rule");
+  const previewNsgPolicy = async () => {
+    if (!selectedNsgGroup) {
+      setError("Create or select a network security group first.");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      const result = await apiRequest<NsgPolicyPreview>(
+        `/api/network-security-groups/${encodeURIComponent(selectedNsgGroup.id)}/preview`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      setNsgPreview(result);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not validate the NSG policy.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const applyNsgPolicy = async () => {
+    if (!selectedNsgGroup || !nsgPreview?.valid) return;
+    setSaving(true);
+    setError("");
+    try {
+      await apiRequest<{ deployment: NsgDeploymentRecord }>(
+        `/api/network-security-groups/${encodeURIComponent(selectedNsgGroup.id)}/apply`,
+        { method: "POST", body: JSON.stringify({ confirmationHash: nsgPreview.confirmationHash }) },
+      );
+      setNsgPreview(null);
+      await refreshNsgDeployment(selectedNsgGroup.id);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not apply the NSG policy.");
+      await refreshNsgDeployment(selectedNsgGroup.id);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const duplicateRule = async (record: GatewayRecord) => {
+    const names = new Set(records.filter((item) => item.kind === record.kind).map((item) => item.name.toLowerCase()));
+    let copyName = `${record.name} copy`;
+    for (let suffix = 2; names.has(copyName.toLowerCase()); suffix += 1) copyName = `${record.name} copy ${suffix}`;
+    setError("");
+    try {
+      const result = await apiRequest<{ config: GatewayRecord }>("/api/gateway-configs", {
+        method: "POST",
+        body: JSON.stringify({ kind: record.kind, name: copyName, config: record.config }),
+      });
+      setRecords((current) => [result.config, ...current]);
+      if (selectedNsgGroup) void refreshNsgDeployment(selectedNsgGroup.id);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not duplicate this rule.");
+    }
+  };
+
+  const bulkDeleteRules = async () => {
+    if (!selectedRuleIds.length) return;
+    if (!window.confirm(`Permanently delete ${selectedRuleIds.length} selected rule(s)? The active policy will remain unchanged until you apply the pending changes.`)) return;
+    setError("");
+    try {
+      await apiRequest<{ deletedCount: number }>("/api/network-security-groups/rules/bulk-delete", {
+        method: "POST",
+        body: JSON.stringify({ ruleIds: selectedRuleIds }),
+      });
+      const deleted = new Set(selectedRuleIds);
+      setRecords((current) => current.filter((record) => !deleted.has(record.id)));
+      setSelectedRuleIds([]);
+      if (selectedNsgGroup) void refreshNsgDeployment(selectedNsgGroup.id);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not delete the selected rules.");
+    }
+  };
+
+  const reorderRules = async (target: GatewayRecord) => {
+    if (!selectedNsgGroup || !draggedRuleId || draggedRuleId === target.id
+      || search.trim()
+      || (selectedKind !== "nsg_rule" && selectedKind !== "url_rule")) return;
+    const ordered = [...visibleRecords];
+    const from = ordered.findIndex((record) => record.id === draggedRuleId);
+    const to = ordered.findIndex((record) => record.id === target.id);
+    if (from < 0 || to < 0) return;
+    const [dragged] = ordered.splice(from, 1);
+    ordered.splice(to, 0, dragged);
+    setDraggedRuleId(null);
+    setError("");
+    try {
+      const result = await apiRequest<{ configs: GatewayRecord[] }>(
+        `/api/network-security-groups/${encodeURIComponent(selectedNsgGroup.id)}/reorder`,
+        { method: "POST", body: JSON.stringify({ kind: selectedKind, ruleIds: ordered.map((record) => record.id) }) },
+      );
+      const updated = new Map(result.configs.map((record) => [record.id, record]));
+      setRecords((current) => current.map((record) => updated.get(record.id) ?? record));
+      if (selectedNsgGroup) void refreshNsgDeployment(selectedNsgGroup.id);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not reorder NSG rules.");
+    }
+  };
+
+  const rollbackNsgPolicy = async () => {
+    if (!selectedNsgGroup) return;
+    const previous = nsgDeployments.find((deployment) =>
+      deployment.status === "applied"
+      && deployment.action !== "deactivate"
+      && deployment.id !== nsgDeploymentState?.active_deployment_id);
+    if (!previous) return;
+    if (!window.confirm(`Restore the previously applied policy from ${new Date(previous.applied_at ?? previous.created_at).toLocaleString()}?`)) return;
+    setSaving(true);
+    setError("");
+    try {
+      await apiRequest<{ deployment: NsgDeploymentRecord }>(
+        `/api/network-security-groups/${encodeURIComponent(selectedNsgGroup.id)}/rollback`,
+        { method: "POST", body: JSON.stringify({ deploymentId: previous.id }) },
+      );
+      await refreshNsgDeployment(selectedNsgGroup.id);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not roll back the NSG policy.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deactivateNsgPolicy = async () => {
+    if (!selectedNsgGroup || !nsgDeploymentState?.active_deployment_id) return;
+    if (!window.confirm(`Deactivate ${selectedNsgGroup.name}? This removes its gateway-ingress rules; unmatched requests will be allowed by the gateway.`)) return;
+    setSaving(true);
+    setError("");
+    try {
+      await apiRequest<{ deployment: NsgDeploymentRecord }>(
+        `/api/network-security-groups/${encodeURIComponent(selectedNsgGroup.id)}/deactivate`,
+        { method: "POST", body: JSON.stringify({ confirm: true }) },
+      );
+      await refreshNsgDeployment(selectedNsgGroup.id);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not deactivate the NSG policy.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const nsgRules = records.filter((record) =>
+    record.kind === "nsg_rule" && (!selectedNsgName || record.config.networkSecurityGroupName === selectedNsgName));
 
   return (
     <>
       <section className="gateway-workspace">
-        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : scope === "api-management" ? "In-house API Management · saved configuration only." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Listener, pool, and WAF records do not change request routing. Configured health probes perform read-only backend checks." : scope === "network-security-group" ? "IP/CIDR Allow/Deny and URL Allow/Block rules are saved for Host + Docker scope only. They do not change the host firewall or filter live URLs; enforcement remains disabled." : scope === "api-management" ? "APIs, backends, products, subscriptions, and request policies are stored and audited here. No proxy is running: API requests are not routed, subscription records do not issue credentials, and limits, IP restrictions, or JWT settings are not enforced." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
+        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : scope === "api-management" ? "In-house API Management · saved configuration only." : scope === "network-security-group" ? "NSG rules are deployed to the WAF gateway only after preview and confirmation." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Listener, pool, and WAF records do not change request routing. Configured health probes perform read-only backend checks." : scope === "network-security-group" ? "This engine filters inbound HTTP/HTTPS requests that pass through the Compose WAF gateway. It is not a host firewall: outbound rules, UDP, arbitrary destination IPs, and non-gateway ports are rejected during validation. No UI action executes shell commands." : scope === "api-management" ? "APIs, backends, products, subscriptions, and request policies are stored and audited here. No proxy is running: API requests are not routed, subscription records do not issue credentials, and limits, IP restrictions, or JWT settings are not enforced." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
         <div className="gateway-layout">
           <nav className="gateway-tabs" aria-label={scope === "load-balancer" ? "Load Balancer configuration tabs" : scope === "api-management" ? "API Management configuration tabs" : scope === "edge-delivery" ? "Edge Delivery configuration tabs" : scope === "traffic-manager" ? "Traffic Manager configuration tabs" : scope === "network-security-group" ? "Network Security Group configuration tabs" : "Application Gateway configuration tabs"}>
             {kinds.map(({ kind, label }) => (
-              <button key={kind} className={`gateway-tab ${!showBackendHealth && selectedKind === kind ? "active" : ""}`} onClick={() => { setShowBackendHealth(false); setSelectedKind(kind); setSearch(""); setError(""); }} aria-current={!showBackendHealth && selectedKind === kind ? "page" : undefined}>
+              <button key={kind} className={`gateway-tab ${!showBackendHealth && selectedKind === kind ? "active" : ""}`} onClick={() => { setShowBackendHealth(false); setSelectedKind(kind); setSearch(""); setError(""); setSelectedRuleIds([]); }} aria-current={!showBackendHealth && selectedKind === kind ? "page" : undefined}>
                 {label}
               </button>
             ))}
@@ -706,8 +942,26 @@ export function GatewayWorkspace({
             {scope === "network-security-group" && selectedKind === "nsg_rule" && user && <div className="nsg-rule-summary">
               <NsgRuleMetric label="Allow rules" count={nsgRules.filter((record) => record.config.action === "allow").length} />
               <NsgRuleMetric label="Deny rules" count={nsgRules.filter((record) => record.config.action === "deny").length} />
-              <NsgRuleMetric label="Enabled in preview" count={nsgRules.filter((record) => record.config.enabled === true).length} />
-              <span className="nsg-preview-badge">Host + Docker · Preview only</span>
+              <NsgRuleMetric label="Enabled" count={nsgRules.filter((record) => record.config.enabled === true).length} />
+              <span className="nsg-preview-badge">Gateway ingress · HTTP/S</span>
+            </div>}
+            {scope === "network-security-group" && (selectedKind === "nsg_rule" || selectedKind === "url_rule") && user && <div className="nsg-deployment-toolbar">
+              <label className="form-label">Network security group
+                <select value={selectedNsgName} onChange={(event) => { setSelectedNsgName(event.target.value); setSelectedRuleIds([]); }}>
+                  <option value="">Select an NSG</option>
+                  {nsgGroups.map((group) => <option key={group.id} value={group.name}>{group.name}</option>)}
+                </select>
+              </label>
+              <span className={`nsg-deployment-status ${nsgDeploymentState?.status ?? "pending"}`}>
+                {loadingNsgState ? "Loading status…" : (nsgDeploymentState?.status ?? "pending").toUpperCase()}
+              </span>
+              <button className="button button-secondary" disabled={!selectedNsgGroup || saving || loadingNsgState} onClick={() => void previewNsgPolicy()}>
+                {saving ? "Working…" : "Preview & apply"}
+              </button>
+              <button className="button button-secondary" disabled={!nsgDeployments.some((deployment) => deployment.status === "applied" && deployment.action !== "deactivate" && deployment.id !== nsgDeploymentState?.active_deployment_id) || saving} onClick={() => void rollbackNsgPolicy()}>
+                Roll back
+              </button>
+              {nsgDeploymentState?.active_deployment_id && hasModulePermission(user, "network_security", "admin") && <button className="button button-secondary" disabled={saving} onClick={() => void deactivateNsgPolicy()}>Deactivate</button>}
             </div>}
             <div className="gateway-toolbar">
               <div className="gateway-title"><div className="gateway-heading-icon"><Layers3 size={17} /></div><div><h2>{scope === "load-balancer" ? "Load balancers" : scope === "api-management" ? `API Management · ${sectionTitle}` : scope === "edge-delivery" ? `Edge Delivery · ${sectionTitle}` : scope === "traffic-manager" ? `Traffic Manager · ${sectionTitle}` : scope === "network-security-group" ? `Network Security Groups · ${sectionTitle}` : sectionTitle}</h2><p>{definition.description}</p></div></div>
@@ -718,6 +972,10 @@ export function GatewayWorkspace({
               </div>
             </div>
             {error && <div role="alert" className="policy-error">{error}</div>}
+            {scope === "network-security-group" && (selectedKind === "nsg_rule" || selectedKind === "url_rule") && hasModulePermission(user, "network_security", "admin") && selectedRuleIds.length > 0 && <div className="nsg-bulk-actions">
+              <span>{selectedRuleIds.length} selected</span>
+              <button className="button button-secondary" onClick={() => void bulkDeleteRules()}>Delete selected rules</button>
+            </div>}
             {!user ? (
               <div className="policy-empty"><Layers3 size={22} /><strong>Sign in to view saved configurations</strong><span>{apiError || "Configuration records are available to authorized administrators."}</span><button className="button button-secondary" onClick={onSignIn}>Sign in</button></div>
             ) : loading ? (
@@ -727,40 +985,59 @@ export function GatewayWorkspace({
             ) : (
               <div className="table-scroll">
                 <table className="gateway-table">
-                  <thead><tr><th>NAME</th><th>CONFIGURATION</th><th>CREATED</th><th>STATUS</th><th /></tr></thead>
+                  <thead><tr>
+                    <th>{scope === "network-security-group" && hasModulePermission(user, "network_security", "admin") && (selectedKind === "nsg_rule" || selectedKind === "url_rule")
+                      ? <input type="checkbox" aria-label="Select all visible rules" checked={visibleRecords.length > 0 && visibleRecords.every((record) => selectedRuleIds.includes(record.id))} onChange={(event) => setSelectedRuleIds(event.target.checked ? visibleRecords.map((record) => record.id) : [])} />
+                      : null}</th>
+                    <th>NAME</th><th>CONFIGURATION</th><th>CREATED</th><th>STATUS</th><th />
+                  </tr></thead>
                   <tbody>
                     {visibleRecords.map((record) => (
-                      <tr key={record.id}>
+                      <tr key={record.id}
+                        draggable={scope === "network-security-group" && canWrite && !search.trim() && (record.kind === "nsg_rule" || record.kind === "url_rule")}
+                        onDragStart={() => setDraggedRuleId(record.id)}
+                        onDragOver={(event) => { if (draggedRuleId) event.preventDefault(); }}
+                        onDrop={(event) => { event.preventDefault(); void reorderRules(record); }}>
+                        <td>{user && hasModulePermission(user, "network_security", "admin") && (record.kind === "nsg_rule" || record.kind === "url_rule")
+                          ? <input type="checkbox" aria-label={`Select ${record.name}`} checked={selectedRuleIds.includes(record.id)} onChange={(event) => setSelectedRuleIds((current) => event.target.checked ? [...current, record.id] : current.filter((id) => id !== record.id))} />
+                          : null}</td>
                         <td><strong className="policy-value">{record.name}</strong></td>
                         <td className="policy-muted">{summarize(record)}</td>
                         <td className="policy-muted">{new Date(record.created_at).toLocaleDateString()}</td>
-                        <td>{record.kind === "url_rule"
-                          ? <span className={`stored-badge ${record.config.enabled === true ? "rule-enabled" : ""}`}><i />{record.config.enabled === true ? "Enabled · saved only" : "Disabled · saved only"}</span>
-                          : record.kind === "nsg_rule"
-                          ? <span className={`stored-badge ${record.config.enabled === true ? "rule-enabled" : ""}`}><i />{record.config.enabled === true ? "Enabled · preview" : "Disabled · preview"}</span>
+                        <td>{record.kind === "url_rule" || record.kind === "nsg_rule"
+                          ? <span className={`stored-badge ${record.config.enabled === true ? "rule-enabled" : ""}`}><i />{record.config.enabled === true ? "Enabled" : "Disabled"}</span>
                           : <span className="stored-badge"><i />Stored only</span>}</td>
                         <td>{user && hasModulePermission(user, permissionForGatewayKind(record.kind), "operate") && <div className="gateway-row-actions">
                           {(record.kind === "nsg_rule" || record.kind === "waf_policy" || record.kind === "url_rule" || record.kind === "load_balancer_rule" || record.kind.startsWith("apim_") || (record.kind === "load_balancer" && Array.isArray(record.config.targets))) && <>
                             <button className="plain-icon-button" aria-label={`${record.kind === "waf_policy" ? "Manage rules for" : "Edit"} ${record.name}`} title={record.kind === "waf_policy" ? "Manage rules" : "Edit rule"} onClick={() => { setEditingRecord(record); setError(""); setModalOpen(true); }}><Pencil size={14} /></button>
                           </>}
-                          {record.kind === "nsg_rule" && <>
+                          {(record.kind === "nsg_rule" || record.kind === "url_rule") && canWrite && <button className="plain-icon-button" aria-label={`Duplicate ${record.name}`} title="Duplicate rule" onClick={() => void duplicateRule(record)}><Plus size={14} /></button>}
+                          {(record.kind === "nsg_rule" || record.kind === "url_rule") && <>
                             <button className="plain-icon-button" aria-label={`${record.config.enabled === true ? "Disable" : "Enable"} ${record.name}`} title={record.config.enabled === true ? "Disable rule" : "Enable rule"} onClick={() => void toggleNsgRule(record)}>{record.config.enabled === true ? <ToggleRight size={17} /> : <ToggleLeft size={17} />}</button>
                           </>}
                           {hasModulePermission(user, permissionForGatewayKind(record.kind), "admin") && <button className="plain-icon-button delete-rule" aria-label={`Delete ${record.name}`} onClick={() => void removeConfig(record)}><Trash2 size={15} /></button>}
                         </div>}</td>
                       </tr>
                     ))}
-                    {visibleRecords.length === 0 && <tr><td className="policy-no-rules" colSpan={5}>{search ? "No configurations match that search." : `No saved ${sectionTitle.toLowerCase()} yet.`}</td></tr>}
+                    {visibleRecords.length === 0 && <tr><td className="policy-no-rules" colSpan={6}>{search ? "No configurations match that search." : `No saved ${sectionTitle.toLowerCase()} yet.`}</td></tr>}
                   </tbody>
                 </table>
               </div>
             )}
             {user && <div className="policy-footer"><span><ShieldCheck size={14} /> Signed in as {user.email} · {roleLabels[user.role]}</span><span>{visibleRecords.length} {definition.label.toLowerCase()}{visibleRecords.length === 1 ? "" : "s"}</span></div>}
+            {scope === "network-security-group" && selectedKind === "nsg_rule" && user && <div className="nsg-deployment-history">
+              <strong>Recent policy deployments</strong>
+              {!nsgDeployments.length && <span>No deployment history yet.</span>}
+              {nsgDeployments.slice(0, 5).map((deployment) => <div key={deployment.id}>
+                <span>{deployment.action} · {deployment.status.toUpperCase()} · {new Date(deployment.created_at).toLocaleString()}</span>
+                {deployment.error && <small>{deployment.error}</small>}
+              </div>)}
+            </div>}
             {user && canRead && !canWrite && <div className="policy-guidance"><LockKeyhole size={14} /> Read-only access: changes are not allowed.</div>}
           </div>}
         </div>
         {scope === "application-gateway" && !showBackendHealth && selectedKind === "waf_policy" && <WafRuleCoverage />}
-        <div className="policy-guidance"><Check size={14} /><span>{scope === "api-management" ? "API definitions and policies can be edited and audited. This in-house control plane does not connect to Azure API Management or enforce requests." : scope === "load-balancer" ? "Load balancer policies are stored separately from Application Gateway listeners and routing rules." : scope === "edge-delivery" ? "Edge Delivery is a self-hosted configuration workspace inspired by Azure Front Door concepts. These saved policies do not provide a CDN or affect live traffic." : scope === "traffic-manager" ? "Traffic Manager records define DNS-routing intent only; no DNS records are published and no health checks or traffic steering run." : scope === "network-security-group" ? "IP and URL rules are saved and audited only; no Azure NSG or host firewall is changed, and URL rules do not filter live traffic." : scope === "application-gateway" ? "Backend health shows real HTTP, HTTPS, or TCP probes for configured backend pool targets; it does not enable or remove targets from live traffic routing." : "Load Balancers has its own separate navigation page and configuration records."}</span></div>
+        <div className="policy-guidance"><Check size={14} /><span>{scope === "api-management" ? "API definitions and policies can be edited and audited. This in-house control plane does not connect to Azure API Management or enforce requests." : scope === "load-balancer" ? "Load balancer policies are stored separately from Application Gateway listeners and routing rules." : scope === "edge-delivery" ? "Edge Delivery is a self-hosted configuration workspace inspired by Azure Front Door concepts. These saved policies do not provide a CDN or affect live traffic." : scope === "traffic-manager" ? "Traffic Manager records define DNS-routing intent only; no DNS records are published and no health checks or traffic steering run." : scope === "network-security-group" ? "Applied policies filter inbound web requests routed through the WAF gateway. Outbound traffic and host-level firewall rules are not supported by this engine." : scope === "application-gateway" ? "Backend health shows real HTTP, HTTPS, or TCP probes for configured backend pool targets; it does not enable or remove targets from live traffic routing." : "Load Balancers has its own separate navigation page and configuration records."}</span></div>
       </section>
       {modalOpen && <GatewayConfigModal
         kind={selectedKind}
@@ -772,6 +1049,26 @@ export function GatewayWorkspace({
         onPreview={selectedKind === "nsg_rule" ? previewNsgRule : undefined}
         initialRecord={editingRecord ?? undefined}
       />}
+      {nsgPreview && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !saving) setNsgPreview(null); }}>
+        <section className="modal-card nsg-policy-confirmation" role="dialog" aria-modal="true" aria-labelledby="nsg-policy-confirmation-title">
+          <div className="modal-heading"><div><div className="modal-icon"><ShieldCheck size={17} /></div><h2 id="nsg-policy-confirmation-title">Review network policy</h2><p>{nsgPreview.summary.groupName} · {nsgPreview.summary.scope}</p></div><button className="plain-icon-button" aria-label="Close preview" disabled={saving} onClick={() => setNsgPreview(null)}>×</button></div>
+          <div className="nsg-policy-preview">
+            <strong>Policy preview</strong>
+            <span>Unmatched requests: <b>{nsgPreview.summary.defaultAction.toUpperCase()}</b></span>
+            <span>IP rules: {nsgPreview.summary.enabledIpRuleCount} enabled / {nsgPreview.summary.ipRuleCount} total</span>
+            <span>URL rules: {nsgPreview.summary.enabledUrlRuleCount} enabled / {nsgPreview.summary.urlRuleCount} total</span>
+            {!nsgPreview.valid && <div role="alert" className="policy-error">
+              <strong>Cannot deploy this policy:</strong>
+              <ul>{nsgPreview.errors.map((message, index) => <li key={`${index}-${message}`}>{message}</li>)}</ul>
+            </div>}
+            {nsgPreview.valid && <p>Applying replaces the currently active gateway policy. The last known-good policy remains active if deployment fails.</p>}
+          </div>
+          <div className="gateway-form-actions">
+            <button type="button" className="button button-secondary" disabled={saving} onClick={() => setNsgPreview(null)}>Cancel</button>
+            <button type="button" className="button button-primary" disabled={!nsgPreview.valid || saving} onClick={() => void applyNsgPolicy()}>{saving ? "Applying…" : "Confirm and apply to gateway"}</button>
+          </div>
+        </section>
+      </div>}
     </>
   );
 }
@@ -793,14 +1090,16 @@ function parseBackendTargets(input: string): GatewayTarget[] {
     } catch {
       throw new Error(`Invalid backend target: ${line}`);
     }
-    if (!["http:", "https:", "tcp:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-      throw new Error(`Use an HTTP, HTTPS, or TCP backend address and optional weight: ${line}`);
+    if (!["http:", "https:", "tcp:"].includes(url.protocol) || url.username || url.password || url.search || url.hash
+      || (url.protocol === "tcp:" && url.pathname !== "/")) {
+      throw new Error(`Use a host/IP with optional HTTP(S) URL path, or a TCP target without a path: ${line}`);
     }
     const protocol: GatewayTarget["protocol"] = url.protocol === "https:" ? "https" : url.protocol === "tcp:" ? "tcp" : "http";
     const host = url.hostname.replace(/^\[|\]$/g, "");
     if (protocol === "tcp" && !url.port) throw new Error(`TCP backend targets require an explicit port: ${line}`);
     const port = url.port ? Number(url.port) : protocol === "https" ? 443 : 80;
-    return { ...(name ? { name } : {}), host, port, protocol, weight };
+    const basePath = url.pathname === "/" ? undefined : url.pathname;
+    return { ...(name ? { name } : {}), host, port, protocol, weight, ...(basePath ? { basePath } : {}) };
   });
   if (targets.length === 0) throw new Error("Enter at least one backend target.");
   if (targets.length > 32) throw new Error("Enter no more than 32 backend targets.");
@@ -1029,7 +1328,7 @@ function summarize(record: GatewayRecord): string {
     case "routing_rule": return `${config.listenerName} · ${config.pathPrefix} → ${config.backendPoolName} · priority ${config.priority}`;
     case "ssl_setting": return `${config.hostname} · TLS ${config.tlsMinimumVersion} · secret reference`;
     case "waf_policy": return `${config.mode} · ${config.ruleset} · ${Array.isArray(config.managedRuleGroups) ? config.managedRuleGroups.length : managedWafRuleGroups.length} OWASP groups · ${Array.isArray(config.customRules) ? config.customRules.length : 0} custom IP rules · ${config.enabled ? "enabled in saved policy" : "disabled in saved policy"}`;
-    case "load_balancer": return `${String(config.algorithm).replace(/_/g, " ")} · ${Array.isArray(config.targets) ? `${config.targets.length} backend target(s)` : `pool ${config.backendPoolName}`}`;
+    case "load_balancer": return `${String(config.algorithm).replace(/_/g, " ")} · ${Array.isArray(config.targets) ? `${config.targets.length} backend target(s)` : `pool ${config.backendPoolName}`} · endpoint pending deployment`;
     case "load_balancer_rule": return `${config.loadBalancerName} · ${String(config.protocol).toUpperCase()} ${config.frontendPort} → ${config.backendPort}`;
     case "apim_backend": return `${config.baseUrl}${config.description ? ` · ${config.description}` : ""}`;
     case "apim_api": return `${config.path} · ${config.version} · backend ${config.backendName} · ${config.subscriptionRequired ? "subscription required" : "open"}`;
@@ -1179,6 +1478,7 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
   const formRef = useRef<HTMLFormElement>(null);
   const [preview, setPreview] = useState<NsgRulePreview | null>(null);
   const [previewError, setPreviewError] = useState("");
+  const [loadBalancerName, setLoadBalancerName] = useState(initialRecord?.name ?? "");
   const [customRules, setCustomRules] = useState<WafCustomRule[]>(() => {
     const savedRules = initialRecord?.config.customRules;
     return Array.isArray(savedRules) ? savedRules.filter(isWafCustomRule) : [];
@@ -1203,7 +1503,9 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
       <section className="modal-card gateway-modal" role="dialog" aria-modal="true" aria-labelledby="gateway-modal-title">
         <div className="modal-heading"><div><div className="modal-icon"><Layers3 size={17} /></div><h2 id="gateway-modal-title">{initialRecord ? `Edit ${definition.label.toLowerCase()}` : `Add ${definition.label.toLowerCase()}`}</h2><p>{definition.description}</p></div><button className="plain-icon-button" aria-label="Close" onClick={onClose}>×</button></div>
         <form ref={formRef} onChange={() => { setPreview(null); setPreviewError(""); }} onSubmit={(event) => { event.preventDefault(); void onSubmit(new FormData(event.currentTarget)); }}>
-          <label className="form-label">{kind === "nsg_rule" || kind === "url_rule" || kind === "load_balancer_rule" ? "Rule name" : "Name"}<input required name="name" maxLength={100} placeholder={kind === "nsg_rule" ? "e.g. Allow-HTTPS" : kind === "url_rule" ? "e.g. Block-social-site" : kind === "load_balancer_rule" ? "e.g. HTTPS-to-apps" : `e.g. Production ${definition.label}`} defaultValue={initialRecord?.name} autoFocus /></label>
+          <label className="form-label">{kind === "nsg_rule" || kind === "url_rule" || kind === "load_balancer_rule" ? "Rule name" : "Name"}{kind === "load_balancer"
+            ? <input required name="name" maxLength={100} placeholder={`e.g. Production ${definition.label}`} value={loadBalancerName} onChange={(event) => setLoadBalancerName(event.target.value)} autoFocus />
+            : <input required name="name" maxLength={100} placeholder={kind === "nsg_rule" ? "e.g. Allow-HTTPS" : kind === "url_rule" ? "e.g. Block-social-site" : kind === "load_balancer_rule" ? "e.g. HTTPS-to-apps" : `e.g. Production ${definition.label}`} defaultValue={initialRecord?.name} autoFocus />}</label>
           <div className="gateway-form-fields">
             {definition.fields.map((field) => {
               const referenceOptions = field.referenceKind ? records.filter((record) => record.kind === field.referenceKind) : [];
@@ -1233,6 +1535,11 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
               </label>;
             })}
           </div>
+          {kind === "load_balancer" && <div className="load-balancer-endpoint-preview">
+            <span>Frontend endpoint</span>
+            <strong>Pending deployment</strong>
+            <small>Compose uses the VM's public IP or configured hostname. Kubernetes can display the address assigned to a LoadBalancer Service. This workspace has not provisioned a live load balancer yet.</small>
+          </div>}
           {kind === "waf_policy" && <>
             <fieldset className="waf-managed-groups">
               <legend>OWASP CRS managed rule groups</legend>
@@ -1272,7 +1579,7 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
           {kind === "traffic_endpoint" && <p className="gateway-field-help">Geographic profiles require a location; subnet profiles require at least one source CIDR. Other routing methods ignore those optional selectors.</p>}
           {kind === "nsg_rule" && <p className="gateway-field-help">Enter an IPv4/IPv6 address, CIDR range, or * for any IP. Source and destination ports accept *, one port, or an inclusive range. Select TCP, UDP, or Any; lower priorities run first. This rule is saved for preview only and does not change a live firewall.</p>}
           {kind === "url_rule" && <p className="gateway-field-help">Hostname rules match that exact hostname. Full URL rules require HTTP or HTTPS and match the exact URL (including path and query when provided); fragments are not supported. URL rules are saved only and do not filter live traffic.</p>}
-          {kind === "load_balancer" && <p className="gateway-field-help">Enter one backend host:port per line, such as 10.0.0.11:8080. Prefix a target with https:// or tcp:// to use a different protocol. At least one backend is required; targets are saved configuration only and are not connected to live traffic.</p>}
+          {kind === "load_balancer" && <p className="gateway-field-help">Enter one backend IP, host:port, or HTTP(S) URL per line. HTTP(S) URLs may include a base path, such as https://app.example.com/api. Add an optional weight after the address, or a name as Name | address. TCP targets require an explicit port and cannot include a path. These settings are saved only; no live traffic is routed.</p>}
           {kind === "load_balancer_rule" && <p className="gateway-field-help">This rule maps traffic arriving on the frontend port to the selected backend port using TCP or UDP. Rules are configuration only and do not route live traffic.</p>}
           {kind === "apim_subscription" && <p className="gateway-field-help">This saves subscriber and product metadata only. It does not issue subscription keys or grant access to a live API.</p>}
           {kind === "apim_policy" && <p className="gateway-field-help">Rate limits, source CIDR restrictions, and JWT issuer/audience settings are saved for future enforcement only. No API requests are currently processed by this workspace.</p>}

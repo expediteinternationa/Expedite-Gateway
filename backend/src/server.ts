@@ -1,7 +1,7 @@
 import "dotenv/config";
 import cookieParser from "cookie-parser";
 import cors from "cors";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { isIP } from "node:net";
 import { rateLimit } from "express-rate-limit";
@@ -11,6 +11,7 @@ import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool } from "./db.js";
 import { getBackendHealthSnapshot, refreshBackendHealth } from "./backendHealth.js";
+import { validateNsgPolicySnapshot, type NsgPolicySnapshot } from "./nsgPolicy.js";
 import {
   compileLocalLogQuery,
   emptyMonitoringSummary,
@@ -36,7 +37,7 @@ app.use(cors({
   origin: allowedOrigin ? [allowedOrigin] : false,
   credentials: true,
 }));
-app.use(express.json({ limit: "32kb" }));
+app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
 
 type Role = "super_admin" | "network_admin" | "security_admin" | "application_admin" | "monitoring_user" | "custom_user";
@@ -379,16 +380,21 @@ const gatewayTargetSchema = z.object({
   port: portNumberSchema,
   protocol: z.enum(["http", "https", "tcp"]),
   weight: z.coerce.number().int().min(1).max(100).default(1),
+  basePath: z.string().max(2048).regex(/^\/[a-zA-Z0-9._~!$&'()*+,;=:@%/-]*$/).refine((value) => !value.includes("..")).optional(),
+}).superRefine((target, context) => {
+  if (target.protocol === "tcp" && target.basePath) {
+    context.addIssue({ code: "custom", path: ["basePath"], message: "TCP backend targets cannot include a URL path" });
+  }
 });
 const networkSecurityGroupSchema = z.object({
-  resourceScope: z.enum(["subnet", "network_interface", "host", "docker_network", "host_and_docker"]).default("host_and_docker"),
+  resourceScope: z.enum(["gateway_ingress", "subnet", "network_interface", "host", "docker_network", "host_and_docker"]).default("gateway_ingress"),
   targetResource: z.string().trim().max(200).optional(),
   defaultAction: z.enum(["allow", "deny"]).default("deny"),
 });
 const nsgRuleSchema = z.object({
   networkSecurityGroupName: gatewayNameSchema,
   direction: z.enum(["inbound", "outbound"]),
-  priority: z.coerce.number().int().min(100).max(4096),
+  priority: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   protocol: z.enum(["tcp", "udp", "any"]),
   sourceAddressPrefix: nsgAddressPrefixSchema,
   sourcePortRange: nsgPortRangeSchema,
@@ -401,8 +407,8 @@ const nsgRuleSchema = z.object({
 const urlRuleSchema = z.object({
   networkSecurityGroupName: gatewayNameSchema,
   direction: z.enum(["inbound", "outbound"]),
-  priority: z.coerce.number().int().min(100).max(4096),
-  matchType: z.enum(["hostname", "url"]),
+  priority: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  matchType: z.enum(["hostname", "wildcard", "url", "path"]),
   matchValue: z.string().trim().min(1).max(2048),
   action: z.enum(["allow", "block"]),
   description: z.string().trim().max(140).optional(),
@@ -411,6 +417,14 @@ const urlRuleSchema = z.object({
   let valid = false;
   if (rule.matchType === "hostname") {
     valid = domainRuleSchema.shape.domain.safeParse(rule.matchValue).success;
+  } else if (rule.matchType === "wildcard") {
+    const suffix = rule.matchValue.startsWith("*.") ? rule.matchValue.slice(2) : "";
+    valid = domainRuleSchema.shape.domain.safeParse(suffix).success;
+  } else if (rule.matchType === "path") {
+    valid = rule.matchValue.startsWith("/")
+      && /^\/[a-zA-Z0-9._~/*?=&%-]*$/.test(rule.matchValue)
+      && !rule.matchValue.includes("..")
+      && (!rule.matchValue.includes("*") || rule.matchValue.endsWith("*"));
   } else {
     try {
       const url = new URL(rule.matchValue);
@@ -427,9 +441,11 @@ const urlRuleSchema = z.object({
     context.addIssue({
       code: "custom",
       path: ["matchValue"],
-      message: rule.matchType === "hostname"
-        ? "Enter a valid hostname or domain"
-        : "Enter a complete HTTP or HTTPS URL without credentials or a fragment",
+      message: rule.matchType === "hostname" || rule.matchType === "wildcard"
+        ? "Enter a valid hostname, or a wildcard domain such as *.example.com"
+        : rule.matchType === "path"
+          ? "Enter a valid absolute path; * is supported only at the end"
+          : "Enter a complete HTTP or HTTPS URL without credentials or a fragment",
     });
   }
 });
@@ -774,6 +790,291 @@ function isUniqueViolation(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "23505";
 }
 
+function isAuthorizedNsgEnforcerRequest(req: Request): boolean {
+  const authorization = req.headers.authorization;
+  const expectedToken = process.env.NSG_ENFORCER_TOKEN;
+  if (typeof authorization !== "string" || !authorization.startsWith("Bearer ") || !expectedToken) return false;
+  const supplied = Buffer.from(authorization.slice(7));
+  const expected = Buffer.from(expectedToken);
+  return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
+
+async function markNsgPolicyPending(client: PoolClient, groupName: string): Promise<void> {
+  await client.query(
+    `INSERT INTO nsg_policy_states (network_security_group_id, status)
+     SELECT id, 'pending' FROM gateway_configs
+     WHERE kind = 'network_security_group' AND lower(name) = lower($1)
+     ON CONFLICT (network_security_group_id)
+     DO UPDATE SET status = 'pending', updated_at = now()`,
+    [groupName],
+  );
+}
+
+async function lockNsgPolicyGroups(client: PoolClient, groupNames: string[]): Promise<void> {
+  const names = [...new Set(groupNames.map((name) => name.trim()).filter(Boolean))]
+    .sort((left, right) => left.toLowerCase().localeCompare(right.toLowerCase()));
+  for (const name of names) {
+    const group = await client.query(
+      "SELECT id FROM gateway_configs WHERE kind = 'network_security_group' AND lower(name) = lower($1)",
+      [name],
+    );
+    if (group.rowCount === 0) throw new Error(`Network security group "${name}" must be saved first`);
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`nsg-policy:${group.rows[0].id}`],
+    );
+  }
+}
+
+async function loadNsgPolicySnapshot(client: PoolClient, groupId: string): Promise<{ snapshot?: NsgPolicySnapshot; errors: string[] }> {
+  const groupResult = await client.query(
+    "SELECT id, name, config FROM gateway_configs WHERE id = $1 AND kind = 'network_security_group'",
+    [groupId],
+  );
+  if (groupResult.rowCount === 0) return { errors: ["Network security group not found."] };
+  const group = groupResult.rows[0] as { id: string; name: string; config: unknown };
+  const parsedGroup = networkSecurityGroupSchema.safeParse(group.config);
+  if (!parsedGroup.success) return { errors: ["The network security group configuration is invalid."] };
+  const result = await client.query(
+    `SELECT id, kind, name, config
+     FROM gateway_configs
+     WHERE kind IN ('nsg_rule', 'url_rule')
+       AND lower(config->>'networkSecurityGroupName') = lower($1)
+     ORDER BY (config->>'priority')::bigint, created_at, id`,
+    [group.name],
+  );
+  const snapshot: NsgPolicySnapshot = {
+    id: group.id,
+    name: group.name,
+    config: parsedGroup.data,
+    ipRules: result.rows
+      .filter((rule: { kind: string }) => rule.kind === "nsg_rule")
+      .map((rule: { id: string; name: string; config: Record<string, unknown> }) => ({ id: rule.id, name: rule.name, config: rule.config })),
+    urlRules: result.rows
+      .filter((rule: { kind: string }) => rule.kind === "url_rule")
+      .map((rule: { id: string; name: string; config: Record<string, unknown> }) => ({ id: rule.id, name: rule.name, config: rule.config })),
+  };
+  const validated = validateNsgPolicySnapshot(snapshot);
+  return { snapshot, errors: validated.errors };
+}
+
+function hashNsgPolicySnapshot(snapshot: NsgPolicySnapshot): string {
+  return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+}
+
+async function callNsgEnforcer(path: string, method: "GET" | "POST", body?: unknown): Promise<Record<string, unknown>> {
+  const baseUrl = process.env.NSG_ENFORCER_URL;
+  const token = process.env.NSG_ENFORCER_TOKEN;
+  if (!baseUrl || !token) throw new Error("The NSG enforcement gateway is not configured");
+  const response = await fetch(new URL(path, baseUrl), {
+    method,
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const text = await response.text();
+  let result: Record<string, unknown> = {};
+  try {
+    result = text ? JSON.parse(text) as Record<string, unknown> : {};
+  } catch {
+    throw new Error("The NSG enforcement gateway returned an unreadable response");
+  }
+  if (!response.ok) {
+    const message = typeof result.error === "string" ? result.error : `The NSG enforcement gateway returned HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  return result;
+}
+
+async function deployNsgPolicy(
+  groupId: string,
+  userId: string,
+  snapshot: NsgPolicySnapshot,
+  action: "apply" | "rollback" | "deactivate",
+  rollbackOf?: string,
+  expectedHash?: string,
+): Promise<Record<string, unknown>> {
+  const client = await pool.connect();
+  const deploymentId = randomUUID();
+  let targetSnapshot = snapshot;
+  let groupName = snapshot.name;
+  let previousDeploymentId: string | null = null;
+  let previousSnapshot: NsgPolicySnapshot | null = null;
+  let engineApplied = false;
+  let deploymentInserted = false;
+  let transactionOpen = false;
+  try {
+    await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [`nsg-policy:${groupId}`]);
+    const group = await client.query(
+      "SELECT id, name FROM gateway_configs WHERE id = $1 AND kind = 'network_security_group'",
+      [groupId],
+    );
+    if (group.rowCount === 0) throw new Error("Network security group not found");
+    groupName = String(group.rows[0].name);
+    if (action === "apply" && expectedHash) {
+      const current = await loadNsgPolicySnapshot(client, groupId);
+      if (!current.snapshot || current.errors.length) throw new Error(current.errors.join(" ") || "NSG policy is invalid");
+      if (hashNsgPolicySnapshot(current.snapshot) !== expectedHash) {
+        throw new Error("NSG rules changed after preview. Validate the latest version before applying.");
+      }
+      targetSnapshot = current.snapshot;
+    }
+    if (targetSnapshot.id !== groupId) throw new Error("The previewed policy no longer matches this NSG");
+    const validation = validateNsgPolicySnapshot(targetSnapshot);
+    if (action !== "deactivate" && !validation.snapshot) {
+      throw new Error(validation.errors.join(" "));
+    }
+
+    await client.query("BEGIN");
+    transactionOpen = true;
+    const state = await client.query(
+      "SELECT active_deployment_id FROM nsg_policy_states WHERE network_security_group_id = $1 FOR UPDATE",
+      [groupId],
+    );
+    previousDeploymentId = state.rows[0]?.active_deployment_id ?? null;
+    if (previousDeploymentId) {
+      const previous = await client.query(
+        "SELECT snapshot FROM nsg_policy_deployments WHERE id = $1 AND status = 'applied'",
+        [previousDeploymentId],
+      );
+      if (previous.rowCount) previousSnapshot = previous.rows[0].snapshot as NsgPolicySnapshot;
+    }
+    await client.query(
+      `INSERT INTO nsg_policy_deployments
+         (id, network_security_group_id, network_security_group_name, action, status, snapshot, rollback_of, created_by)
+       VALUES ($1, $2, $3, $4, 'pending', $5::jsonb, $6, $7)`,
+      [deploymentId, groupId, groupName, action, JSON.stringify(targetSnapshot), rollbackOf ?? null, userId],
+    );
+    deploymentInserted = true;
+    await client.query(
+      `INSERT INTO nsg_policy_states (network_security_group_id, status)
+       VALUES ($1, 'applying')
+       ON CONFLICT (network_security_group_id)
+       DO UPDATE SET status = 'applying', updated_at = now()`,
+      [groupId],
+    );
+    await client.query(
+      "UPDATE nsg_policy_deployments SET status = 'applying' WHERE id = $1",
+      [deploymentId],
+    );
+    await client.query("COMMIT");
+    transactionOpen = false;
+
+    let deployError: unknown;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const result = await callNsgEnforcer("/_internal/nsg/apply", "POST", {
+          deploymentId,
+          groupId,
+          action: action === "deactivate" ? "deactivate" : "apply",
+          snapshot: targetSnapshot,
+        });
+        if (result.status !== "applied") throw new Error("The enforcement gateway did not confirm the policy");
+        engineApplied = true;
+        deployError = undefined;
+        break;
+      } catch (error) {
+        deployError = error;
+      }
+    }
+    if (deployError) throw deployError;
+
+    await client.query("BEGIN");
+    transactionOpen = true;
+    await client.query(
+      `UPDATE nsg_policy_deployments
+       SET status = 'applied', applied_at = now(), error = NULL
+       WHERE id = $1`,
+      [deploymentId],
+    );
+    await client.query(
+      `UPDATE nsg_policy_states
+       SET status = 'applied', active_deployment_id = $2, updated_at = now()
+       WHERE network_security_group_id = $1`,
+      [groupId, action === "deactivate" ? null : deploymentId],
+    );
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
+       VALUES ($1, $2, 'network_security_group', $3, $4::jsonb)`,
+      [userId, `nsg.policy.${action}`, groupId, JSON.stringify({ deploymentId, rollbackOf: rollbackOf ?? null, snapshot: targetSnapshot })],
+    );
+    const saved = await client.query(
+      "SELECT id, network_security_group_name, action, status, error, rollback_of, created_at, applied_at FROM nsg_policy_deployments WHERE id = $1",
+      [deploymentId],
+    );
+    await client.query("COMMIT");
+    transactionOpen = false;
+    return saved.rows[0] as Record<string, unknown>;
+  } catch (error) {
+    if (transactionOpen) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Could not roll back NSG deployment transaction", rollbackError);
+      }
+    }
+    if (engineApplied) {
+      try {
+        await callNsgEnforcer("/_internal/nsg/apply", "POST", previousSnapshot
+          ? {
+            deploymentId: previousDeploymentId,
+            groupId,
+            action: "apply",
+            snapshot: previousSnapshot,
+          }
+          : {
+            deploymentId: randomUUID(),
+            groupId,
+            action: "deactivate",
+            snapshot: targetSnapshot,
+          });
+      } catch (restoreError) {
+        console.error("Could not restore the last known-good NSG policy", restoreError);
+      }
+    }
+    const message = error instanceof Error ? error.message : "NSG policy deployment failed";
+    if (deploymentInserted) {
+      try {
+        await client.query("BEGIN");
+        await client.query(
+          "UPDATE nsg_policy_deployments SET status = 'failed', error = $2 WHERE id = $1",
+          [deploymentId, message.slice(0, 1000)],
+        );
+        await client.query(
+          `UPDATE nsg_policy_states
+           SET status = 'failed', active_deployment_id = $2, updated_at = now()
+           WHERE network_security_group_id = $1`,
+          [groupId, previousDeploymentId],
+        );
+        await client.query(
+          `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
+           VALUES ($1, 'nsg.policy.failed', 'network_security_group', $2, $3::jsonb)`,
+          [userId, groupId, JSON.stringify({ deploymentId, action, error: message.slice(0, 1000) })],
+        );
+        await client.query("COMMIT");
+      } catch (failureRecordError) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error("Could not roll back failed NSG deployment status", rollbackError);
+        }
+        console.error("Could not persist failed NSG deployment status", failureRecordError);
+      }
+    }
+    throw new Error(message);
+  } finally {
+    try {
+      await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`nsg-policy:${groupId}`]);
+    } catch (unlockError) {
+      console.error("Could not release NSG deployment lock", unlockError);
+    }
+    client.release();
+  }
+}
+
 function registerPolicyRoutes(definition: PolicyDefinition) {
   const { path, table, columns, schema, values, module, resourceType } = definition;
   const columnList = [...columns, "created_by"].join(", ");
@@ -900,6 +1201,387 @@ registerPolicyRoutes({
   resourceType: "port_policy",
 });
 
+app.get("/internal/nsg-policies", async (req, res, next) => {
+  if (!isAuthorizedNsgEnforcerRequest(req)) {
+    res.status(404).json({ error: "Not found" });
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const interrupted = await client.query(
+      `UPDATE nsg_policy_deployments SET status = 'failed', error = 'Enforcement service restarted during deployment'
+       WHERE status = 'applying' RETURNING id, network_security_group_id, created_by`,
+    );
+    for (const deployment of interrupted.rows) {
+      if (deployment.network_security_group_id) {
+        await client.query(
+          "UPDATE nsg_policy_states SET status = 'failed', updated_at = now() WHERE network_security_group_id = $1 AND status = 'applying'",
+          [deployment.network_security_group_id],
+        );
+      }
+      await client.query(
+        `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
+         VALUES ($1, 'nsg.policy.failed', 'network_security_group', $2, $3::jsonb)`,
+        [deployment.created_by, deployment.network_security_group_id, JSON.stringify({ deploymentId: deployment.id, error: "Enforcement service restarted during deployment" })],
+      );
+    }
+    const result = await client.query(
+      `SELECT d.id AS "deploymentId", d.snapshot
+       FROM nsg_policy_states s
+       JOIN nsg_policy_deployments d ON d.id = s.active_deployment_id
+       WHERE d.status = 'applied'`,
+    );
+    await client.query("COMMIT");
+    res.json({ policies: result.rows });
+  } catch (error) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (rollbackError) {
+      next(rollbackError);
+      return;
+    }
+    next(error);
+  } finally {
+    client.release();
+  }
+});
+
+app.get(
+  "/api/network-security-groups/:id/deployments",
+  requireAuth,
+  requireModulePermission("network_security", "read"),
+  async (req, res, next) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) {
+      res.status(400).json({ error: "Invalid network security group id" });
+      return;
+    }
+    try {
+      const [group, state, deployments] = await Promise.all([
+        pool.query("SELECT id, name FROM gateway_configs WHERE id = $1 AND kind = 'network_security_group'", [id.data]),
+        pool.query("SELECT status, active_deployment_id FROM nsg_policy_states WHERE network_security_group_id = $1", [id.data]),
+        pool.query(
+          `SELECT id, action, status, error, rollback_of, created_at, applied_at
+           FROM nsg_policy_deployments WHERE network_security_group_id = $1
+           ORDER BY created_at DESC LIMIT 50`,
+          [id.data],
+        ),
+      ]);
+      if (group.rowCount === 0) {
+        res.status(404).json({ error: "Network security group not found" });
+        return;
+      }
+      res.json({
+        group: group.rows[0],
+        state: state.rows[0] ?? { status: "pending", active_deployment_id: null },
+        deployments: deployments.rows,
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+app.post(
+  "/api/network-security-groups/:id/preview",
+  requireAuth,
+  requireModulePermission("network_security", "operate"),
+  async (req, res, next) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) {
+      res.status(400).json({ error: "Invalid network security group id" });
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      const { snapshot, errors } = await loadNsgPolicySnapshot(client, id.data);
+      if (!snapshot) {
+        res.status(404).json({ error: errors.join(" ") });
+        return;
+      }
+      res.json({
+        valid: errors.length === 0,
+        errors,
+        confirmationHash: hashNsgPolicySnapshot(snapshot),
+        summary: {
+          groupName: snapshot.name,
+          scope: snapshot.config.resourceScope,
+          defaultAction: snapshot.config.defaultAction,
+          ipRuleCount: snapshot.ipRules.length,
+          enabledIpRuleCount: snapshot.ipRules.filter((rule) => rule.config.enabled === true).length,
+          urlRuleCount: snapshot.urlRules.length,
+          enabledUrlRuleCount: snapshot.urlRules.filter((rule) => rule.config.enabled === true).length,
+        },
+      });
+    } catch (error) {
+      next(error);
+    } finally {
+      client.release();
+    }
+  },
+);
+
+app.post(
+  "/api/network-security-groups/:id/apply",
+  requireAuth,
+  requireModulePermission("network_security", "operate"),
+  async (req: AuthenticatedRequest, res, next) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    const confirmationHash = z.string().regex(/^[a-f0-9]{64}$/).safeParse(req.body?.confirmationHash);
+    if (!id.success || !confirmationHash.success) {
+      res.status(400).json({ error: "A valid group id and policy preview confirmation are required" });
+      return;
+    }
+    const client = await pool.connect();
+    let snapshot: NsgPolicySnapshot | undefined;
+    let errors: string[] = [];
+    try {
+      ({ snapshot, errors } = await loadNsgPolicySnapshot(client, id.data));
+      if (!snapshot) {
+        res.status(404).json({ error: errors.join(" ") });
+        return;
+      }
+      if (errors.length) {
+        res.status(400).json({ error: "This policy cannot be deployed through the selected gateway", details: errors });
+        return;
+      }
+      if (hashNsgPolicySnapshot(snapshot) !== confirmationHash.data) {
+        res.status(409).json({ error: "NSG rules changed after preview. Validate the latest version before applying." });
+        return;
+      }
+    } catch (error) {
+      next(error);
+      return;
+    } finally {
+      client.release();
+    }
+    try {
+      const deployment = await deployNsgPolicy(id.data, req.user!.sub, snapshot, "apply", undefined, confirmationHash.data);
+      res.json({ deployment });
+    } catch (error) {
+      res.status(502).json({ error: error instanceof Error ? error.message : "NSG policy deployment failed" });
+    }
+  },
+);
+
+app.post(
+  "/api/network-security-groups/:id/rollback",
+  requireAuth,
+  requireModulePermission("network_security", "operate"),
+  async (req: AuthenticatedRequest, res, next) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    const deploymentId = z.string().uuid().safeParse(req.body?.deploymentId);
+    if (!id.success || !deploymentId.success) {
+      res.status(400).json({ error: "A valid NSG and previous deployment are required" });
+      return;
+    }
+    try {
+      const [group, target, active] = await Promise.all([
+        pool.query("SELECT name FROM gateway_configs WHERE id = $1 AND kind = 'network_security_group'", [id.data]),
+        pool.query(
+          "SELECT snapshot FROM nsg_policy_deployments WHERE id = $1 AND network_security_group_id = $2 AND status = 'applied' AND action <> 'deactivate'",
+          [deploymentId.data, id.data],
+        ),
+        pool.query("SELECT active_deployment_id FROM nsg_policy_states WHERE network_security_group_id = $1", [id.data]),
+      ]);
+      if (group.rowCount === 0 || target.rowCount === 0) {
+        res.status(404).json({ error: "The selected previous applied policy was not found" });
+        return;
+      }
+      if (active.rows[0]?.active_deployment_id === deploymentId.data) {
+        res.status(409).json({ error: "That policy is already active" });
+        return;
+      }
+      const snapshot = target.rows[0].snapshot as NsgPolicySnapshot;
+      const deployment = await deployNsgPolicy(id.data, req.user!.sub, snapshot, "rollback", deploymentId.data);
+      res.json({ deployment });
+    } catch (error) {
+      if (error instanceof Error && error.message === "Network security group not found") {
+        res.status(404).json({ error: error.message });
+        return;
+      }
+      res.status(502).json({ error: error instanceof Error ? error.message : "NSG rollback failed" });
+    }
+  },
+);
+
+app.post(
+  "/api/network-security-groups/:id/deactivate",
+  requireAuth,
+  requireModulePermission("network_security", "admin"),
+  async (req: AuthenticatedRequest, res, next) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success || req.body?.confirm !== true) {
+      res.status(400).json({ error: "Explicit confirmation is required to deactivate an NSG" });
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      const group = await client.query(
+        "SELECT id, name, config FROM gateway_configs WHERE id = $1 AND kind = 'network_security_group'",
+        [id.data],
+      );
+      if (group.rowCount === 0) {
+        res.status(404).json({ error: "Network security group not found" });
+        return;
+      }
+      const state = await client.query(
+        `SELECT d.snapshot FROM nsg_policy_states s
+         LEFT JOIN nsg_policy_deployments d ON d.id = s.active_deployment_id
+         WHERE s.network_security_group_id = $1`,
+        [id.data],
+      );
+      const snapshot = state.rows[0]?.snapshot as NsgPolicySnapshot | undefined
+        ?? {
+          id: id.data,
+          name: String(group.rows[0].name),
+          config: networkSecurityGroupSchema.parse(group.rows[0].config),
+          ipRules: [],
+          urlRules: [],
+        };
+      const deployment = await deployNsgPolicy(id.data, req.user!.sub, snapshot, "deactivate");
+      res.json({ deployment });
+    } catch (error) {
+      res.status(502).json({ error: error instanceof Error ? error.message : "NSG deactivation failed" });
+    } finally {
+      client.release();
+    }
+  },
+);
+
+app.post(
+  "/api/network-security-groups/rules/bulk-delete",
+  requireAuth,
+  requireModulePermission("network_security", "admin"),
+  async (req: AuthenticatedRequest, res, next) => {
+    const parsed = z.object({
+      ruleIds: z.array(z.string().uuid()).min(1).max(10000).superRefine((ids, context) => {
+        if (new Set(ids).size !== ids.length) context.addIssue({ code: "custom", message: "Rule ids must be unique" });
+      }),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Select one or more valid NSG rules" });
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const selected = await client.query(
+        `SELECT id, kind, name, config FROM gateway_configs
+         WHERE id = ANY($1::uuid[]) AND kind IN ('nsg_rule', 'url_rule')
+         FOR UPDATE`,
+        [parsed.data.ruleIds],
+      );
+      if (selected.rowCount !== parsed.data.ruleIds.length) {
+        await client.query("ROLLBACK");
+        res.status(400).json({ error: "The selection contains a missing or non-NSG rule" });
+        return;
+      }
+      const groups = new Set<string>();
+      for (const rule of selected.rows) {
+        const groupName = String(rule.config.networkSecurityGroupName);
+        groups.add(groupName);
+        await client.query(
+          `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
+           VALUES ($1, 'gateway_config.deleted', $2, $3, $4::jsonb)`,
+          [req.user!.sub, rule.kind, rule.id, JSON.stringify({ ...rule, bulk: true })],
+        );
+      }
+      await lockNsgPolicyGroups(client, [...groups]);
+      await client.query("DELETE FROM gateway_configs WHERE id = ANY($1::uuid[])", [parsed.data.ruleIds]);
+      for (const groupName of groups) await markNsgPolicyPending(client, groupName);
+      await client.query("COMMIT");
+      res.json({ deletedCount: selected.rowCount });
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        next(rollbackError);
+        return;
+      }
+      next(error);
+    } finally {
+      client.release();
+    }
+  },
+);
+
+app.post(
+  "/api/network-security-groups/:id/reorder",
+  requireAuth,
+  requireModulePermission("network_security", "operate"),
+  async (req: AuthenticatedRequest, res, next) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    const parsed = z.object({
+      kind: z.enum(["nsg_rule", "url_rule"]),
+      ruleIds: z.array(z.string().uuid()).min(1).max(100000).superRefine((ids, context) => {
+        if (new Set(ids).size !== ids.length) context.addIssue({ code: "custom", message: "Rule ids must be unique" });
+      }),
+    }).safeParse(req.body);
+    if (!id.success || !parsed.success) {
+      res.status(400).json({ error: "A valid NSG and ordered rule list are required" });
+      return;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const group = await client.query(
+        "SELECT id, name FROM gateway_configs WHERE id = $1 AND kind = 'network_security_group'",
+        [id.data],
+      );
+      if (group.rowCount === 0) {
+        await client.query("ROLLBACK");
+        res.status(404).json({ error: "Network security group not found" });
+        return;
+      }
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`nsg-policy:${id.data}`]);
+      const current = await client.query(
+        `SELECT id, name, config FROM gateway_configs
+         WHERE kind = $1 AND lower(config->>'networkSecurityGroupName') = lower($2)
+         FOR UPDATE`,
+        [parsed.data.kind, group.rows[0].name],
+      );
+      if (current.rowCount !== parsed.data.ruleIds.length
+        || !current.rows.every((rule: { id: string }) => parsed.data.ruleIds.includes(rule.id))) {
+        await client.query("ROLLBACK");
+        res.status(409).json({ error: "The rule list changed. Refresh the NSG rules and try again." });
+        return;
+      }
+      const beforeById = new Map(current.rows.map((rule: { id: string; config: Record<string, unknown> }) => [rule.id, rule]));
+      const updatedRecords: Record<string, unknown>[] = [];
+      for (const [index, ruleId] of parsed.data.ruleIds.entries()) {
+        const before = beforeById.get(ruleId)!;
+        const config = { ...before.config, priority: index + 1 };
+        const updated = await client.query(
+          `UPDATE gateway_configs SET config = $2::jsonb, updated_at = now()
+           WHERE id = $1 RETURNING id, kind, name, config, created_at`,
+          [ruleId, JSON.stringify(config)],
+        );
+        updatedRecords.push(updated.rows[0] as Record<string, unknown>);
+        await client.query(
+          `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
+           VALUES ($1, 'gateway_config.updated', $2, $3, $4::jsonb)`,
+          [req.user!.sub, parsed.data.kind, ruleId, JSON.stringify({ before, after: updated.rows[0], reason: "priority_reorder" })],
+        );
+      }
+      await markNsgPolicyPending(client, String(group.rows[0].name));
+      await client.query("COMMIT");
+      res.json({ configs: updatedRecords });
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        next(rollbackError);
+        return;
+      }
+      next(error);
+    } finally {
+      client.release();
+    }
+  },
+);
+
 app.get("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, res, next) => {
   const kind = req.query.kind === undefined ? undefined : gatewayConfigKindSchema.safeParse(req.query.kind);
   if (kind && !kind.success) {
@@ -974,28 +1656,14 @@ app.post(
         res.status(500).json({ error: "The selected network security group has invalid saved settings" });
         return;
       }
-      const [duplicateName, duplicatePriority] = await Promise.all([
-        pool.query(
-          `SELECT 1 FROM gateway_configs
-           WHERE kind = 'nsg_rule' AND lower(name) = lower($1)
-             AND ($2::uuid IS NULL OR id <> $2::uuid)`,
-          [name.data, excludeId?.success ? excludeId.data : null],
-        ),
-        pool.query(
-          `SELECT 1 FROM gateway_configs
-           WHERE kind = 'nsg_rule'
-             AND lower(config->>'networkSecurityGroupName') = lower($1)
-             AND config->>'priority' = $2
-             AND ($3::uuid IS NULL OR id <> $3::uuid)`,
-          [rule.data.networkSecurityGroupName, String(rule.data.priority), excludeId?.success ? excludeId.data : null],
-        ),
-      ]);
+      const duplicateName = await pool.query(
+        `SELECT 1 FROM gateway_configs
+         WHERE kind = 'nsg_rule' AND lower(name) = lower($1)
+           AND ($2::uuid IS NULL OR id <> $2::uuid)`,
+        [name.data, excludeId?.success ? excludeId.data : null],
+      );
       if (duplicateName.rowCount && duplicateName.rowCount > 0) {
         res.status(409).json({ error: "An NSG rule with this name already exists" });
-        return;
-      }
-      if (duplicatePriority.rowCount && duplicatePriority.rowCount > 0) {
-        res.status(409).json({ error: "That NSG already has a rule with this priority" });
         return;
       }
       res.json({
@@ -1053,6 +1721,9 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
         return;
       }
     }
+    if (kind.data === "nsg_rule" || kind.data === "url_rule") {
+      await lockNsgPolicyGroups(client, [(config.data as { networkSecurityGroupName: string }).networkSecurityGroupName]);
+    }
     if (kind.data === "traffic_endpoint") {
       const endpoint = config.data as { profileName: string; geographicLocation?: string; sourceCidrs: string[] };
       const profile = await client.query(
@@ -1068,21 +1739,6 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
       if (routingMethod === "subnet" && endpoint.sourceCidrs.length === 0) {
         await client.query("ROLLBACK");
         res.status(400).json({ error: "Subnet routing profiles require at least one source CIDR on each endpoint" });
-        return;
-      }
-    }
-    if (kind.data === "nsg_rule" || kind.data === "url_rule") {
-      const rule = config.data as { networkSecurityGroupName: string; priority: number };
-      const duplicatePriority = await client.query(
-        `SELECT 1 FROM gateway_configs
-         WHERE kind = $1
-           AND lower(config->>'networkSecurityGroupName') = lower($2)
-           AND config->>'priority' = $3`,
-        [kind.data, rule.networkSecurityGroupName, String(rule.priority)],
-      );
-      if (duplicatePriority.rowCount && duplicatePriority.rowCount > 0) {
-        await client.query("ROLLBACK");
-        res.status(409).json({ error: `That NSG already has a ${kind.data === "url_rule" ? "URL " : ""}rule with this priority` });
         return;
       }
     }
@@ -1110,6 +1766,9 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
       [kind.data, name.data, JSON.stringify(config.data), req.user!.sub],
     );
     const saved = result.rows[0] as Record<string, unknown>;
+    if (kind.data === "nsg_rule" || kind.data === "url_rule") {
+      await markNsgPolicyPending(client, String((config.data as { networkSecurityGroupName: string }).networkSecurityGroupName));
+    }
     await client.query(
       `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
        VALUES ($1, 'gateway_config.created', $2, $3, $4::jsonb)`,
@@ -1222,25 +1881,18 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
         return;
       }
       const duplicates = await client.query(
-        `SELECT
-           EXISTS (SELECT 1 FROM gateway_configs WHERE kind = $1 AND lower(name) = lower($2) AND id <> $4) AS duplicate_name,
-           EXISTS (SELECT 1 FROM gateway_configs
-                   WHERE kind = $1
-                     AND lower(config->>'networkSecurityGroupName') = lower($3)
-                     AND config->>'priority' = $5
-                     AND id <> $4) AS duplicate_priority`,
-        [editableKind, name.data, rule.networkSecurityGroupName, id.data, String(rule.priority)],
+        "SELECT 1 FROM gateway_configs WHERE kind = $1 AND lower(name) = lower($2) AND id <> $3",
+        [editableKind, name.data, id.data],
       );
-      if (duplicates.rows[0].duplicate_name) {
+      if (duplicates.rowCount && duplicates.rowCount > 0) {
         await client.query("ROLLBACK");
         res.status(409).json({ error: `An ${editableKind === "url_rule" ? "URL " : ""}NSG rule with this name already exists` });
         return;
       }
-      if (duplicates.rows[0].duplicate_priority) {
-        await client.query("ROLLBACK");
-        res.status(409).json({ error: `That NSG already has a ${editableKind === "url_rule" ? "URL " : ""}rule with this priority` });
-        return;
-      }
+      await lockNsgPolicyGroups(client, [
+        String((existing.rows[0].config as { networkSecurityGroupName: string }).networkSecurityGroupName),
+        rule.networkSecurityGroupName,
+      ]);
     } else if (editableKind === "load_balancer_rule") {
       const rule = config.data as { loadBalancerName: string; protocol: string; frontendPort: number };
       const loadBalancer = await client.query(
@@ -1334,6 +1986,14 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
        RETURNING id, kind, name, config, created_at`,
       [id.data, name.data, JSON.stringify(config.data)],
     );
+    if (editableKind === "nsg_rule" || editableKind === "url_rule") {
+      const oldGroupName = String((existing.rows[0].config as { networkSecurityGroupName: string }).networkSecurityGroupName);
+      const newGroupName = String((config.data as { networkSecurityGroupName: string }).networkSecurityGroupName);
+      await markNsgPolicyPending(client, oldGroupName);
+      if (oldGroupName.toLowerCase() !== newGroupName.toLowerCase()) {
+        await markNsgPolicyPending(client, newGroupName);
+      }
+    }
     await client.query(
       `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
        VALUES ($1, 'gateway_config.updated', $2, $3, $4::jsonb)`,
@@ -1402,6 +2062,19 @@ app.delete("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReq
       return;
     }
 
+    if (configRecord.kind === "network_security_group") {
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`nsg-policy:${configRecord.id}`]);
+      const activePolicy = await client.query(
+        "SELECT active_deployment_id FROM nsg_policy_states WHERE network_security_group_id = $1 FOR UPDATE",
+        [configRecord.id],
+      );
+      if (activePolicy.rows[0]?.active_deployment_id) {
+        await client.query("ROLLBACK");
+        res.status(409).json({ error: "This NSG has an active policy. Deactivate it before deleting the group." });
+        return;
+      }
+    }
+
     const references = await client.query(
       `SELECT id FROM gateway_configs WHERE
         ($1 = 'ssl_setting' AND kind = 'listener' AND lower(config->>'sslSettingName') = lower($2)) OR
@@ -1451,6 +2124,11 @@ app.delete("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReq
       return;
     }
 
+    if (configRecord.kind === "nsg_rule" || configRecord.kind === "url_rule") {
+      const groupName = String(configRecord.config.networkSecurityGroupName);
+      await lockNsgPolicyGroups(client, [groupName]);
+      await markNsgPolicyPending(client, groupName);
+    }
     await client.query("DELETE FROM gateway_configs WHERE id = $1", [id.data]);
     await client.query(
       `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)

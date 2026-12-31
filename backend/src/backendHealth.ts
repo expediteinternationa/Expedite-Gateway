@@ -8,6 +8,7 @@ const targetSchema = z.object({
   host: z.string().min(1).max(253),
   port: z.number().int().min(1).max(65535),
   protocol: z.enum(["http", "https", "tcp"]),
+  basePath: z.string().max(2048).optional(),
 });
 
 const backendPoolSchema = z.object({ targets: z.array(targetSchema).max(32) });
