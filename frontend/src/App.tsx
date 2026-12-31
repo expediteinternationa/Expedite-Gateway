@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
-  ArrowDownRight,
   ArrowRight,
-  ArrowUpRight,
   Bell,
   Blocks,
   Box,
@@ -11,10 +9,8 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleHelp,
-  Clock3,
   Cloud,
   Command,
-  Download,
   Ellipsis,
   ExternalLink,
   FileClock,
@@ -30,19 +26,23 @@ import {
   Server,
   Settings,
   Shield,
-  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
   Users,
   X,
   Zap,
+  KeyRound,
 } from "lucide-react";
-import { ApiError, apiRequest, type SessionUser } from "./api";
+import type { LucideIcon } from "lucide-react";
+import { ApiError, apiRequest, type PermissionModule, type SessionUser } from "./api";
+import { ChangePasswordModal } from "./ChangePasswordModal";
 import { GatewayWorkspace } from "./GatewayWorkspace";
 import { MonitoringWorkspace } from "./MonitoringWorkspace";
 import { PolicyWorkspace } from "./PolicyWorkspace";
 import { SignInModal } from "./SignInModal";
+import { UserManagementWorkspace } from "./UserManagementWorkspace";
+import { hasModulePermission, permissionForPage } from "./permissions";
 
 type AppRecord = {
   id: string;
@@ -81,18 +81,74 @@ function toAppRecord(record: ApplicationApiRecord): AppRecord {
 }
 
 const navigation = [
-  { label: "Overview", items: [{ label: "Dashboard", icon: LayoutDashboard }, { label: "Applications", icon: Blocks, count: "12" }, { label: "Application Gateway", icon: Network }, { label: "Edge Delivery", icon: Globe2 }, { label: "Traffic Manager", icon: Globe2 }, { label: "Load Balancers", icon: SlidersHorizontal }, { label: "Backend Servers", icon: Server, count: "24" }] },
-  { label: "SECURITY", items: [{ label: "WAF Security", icon: Shield }, { label: "IP Management", icon: Globe2 }, { label: "Network Policies", icon: LockKeyhole }, { label: "Network Security Groups", icon: Shield }, { label: "Port Management", icon: SlidersHorizontal }, { label: "SSL Certificates", icon: ShieldCheck, count: "2" }] },
+  { label: "Overview", items: [{ label: "Dashboard", icon: LayoutDashboard }, { label: "Applications", icon: Blocks }, { label: "Application Gateway", icon: Network }, { label: "Edge Delivery", icon: Globe2 }, { label: "Traffic Manager", icon: Globe2 }, { label: "Load Balancers", icon: SlidersHorizontal }, { label: "Backend Servers", icon: Server }] },
+  { label: "SECURITY", items: [{ label: "WAF Security", icon: Shield }, { label: "IP Management", icon: Globe2 }, { label: "Network Policies", icon: LockKeyhole }, { label: "Network Security Groups", icon: Shield }, { label: "Port Management", icon: SlidersHorizontal }, { label: "SSL Certificates", icon: ShieldCheck }] },
   { label: "INFRASTRUCTURE", items: [{ label: "Docker Infrastructure", icon: Box }, { label: "VM Infrastructure", icon: HardDrive }] },
   { label: "OPERATIONS", items: [{ label: "Monitoring", icon: Activity }, { label: "Audit Logs", icon: FileClock }, { label: "User Management", icon: Users }, { label: "System Settings", icon: Settings }] },
 ];
 
-const securityEvents = [
-  { icon: ShieldAlert, tone: "red", title: "SQL injection attempt blocked", detail: "203.0.113.42 · Public Website", time: "2 min ago" },
-  { icon: LockKeyhole, tone: "amber", title: "New IP added to blocklist", detail: "198.51.100.27 · CrowdSec", time: "18 min ago" },
-  { icon: ShieldCheck, tone: "green", title: "TLS certificate renewed", detail: "*.expediteintl.in · Let's Encrypt", time: "1 hour ago" },
-  { icon: Activity, tone: "blue", title: "Backend recovered", detail: "10.10.1.22:8080 · Public Website", time: "3 hours ago" },
-];
+const platformModules: {
+  title: string;
+  description: string;
+  status: string;
+  tone: "teal" | "amber" | "slate" | "blue";
+  icon: LucideIcon;
+  page?: string;
+  module?: PermissionModule;
+}[] = [
+  {
+    title: "Application Gateway",
+    description: "Manage listeners, routes, backend pools and probes. Health checks run against configured backends; saved routing does not change live traffic.",
+    status: "Backend probes",
+    tone: "teal",
+    icon: Network,
+    page: "Application Gateway",
+    module: "application_gateway",
+  },
+  {
+    title: "Network Security",
+    description: "Create and preview host + Docker rules. Saved rules are not applied to the VM or container firewall.",
+    status: "Preview only",
+    tone: "amber",
+    icon: LockKeyhole,
+    page: "Network Security Groups",
+    module: "network_security",
+  },
+  {
+    title: "Web Application Firewall",
+    description: "The integrated Docker Compose deployment places OWASP CRS in front of the UI. The direct dev preview bypasses WAF; saved policies do not reconfigure the runtime.",
+    status: "Compose runtime",
+    tone: "blue",
+    icon: ShieldCheck,
+    page: "WAF Security",
+    module: "waf",
+  },
+  {
+    title: "Load Balancer",
+    description: "Configure and review load-balancing policies. Policy records are saved, but are not yet distributing live traffic.",
+    status: "Saved config",
+    tone: "slate",
+    icon: SlidersHorizontal,
+    page: "Load Balancers",
+    module: "load_balancer",
+  },
+  {
+    title: "API Management",
+    description: "API consumer keys, authentication and rate limits are planned for a future release.",
+    status: "Planned",
+    tone: "slate",
+    icon: KeyRound,
+  },
+  {
+    title: "Monitoring",
+    description: "Review local event data and backend probe results. Log collection depends on a configured source.",
+    status: "Probes + logs",
+    tone: "blue",
+    icon: Activity,
+    page: "Monitoring",
+    module: "monitoring",
+  },
+] as const;
 
 function LogoSlot() {
   return (
@@ -101,36 +157,6 @@ function LogoSlot() {
       <div className="brand-copy">
         <strong>Expedite <span>Gateway</span></strong>
         <small>EXPEDITE INTERNATIONAL INDIA</small>
-      </div>
-    </div>
-  );
-}
-
-function Sparkline({ color, points }: { color: string; points: string }) {
-  return (
-    <svg className="sparkline" viewBox="0 0 120 38" preserveAspectRatio="none" aria-hidden="true">
-      <polyline points={points} fill="none" stroke={color} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function TrafficChart() {
-  return (
-    <div className="traffic-chart">
-      <div className="chart-axis"><span>8k</span><span>6k</span><span>4k</span><span>2k</span><span>0</span></div>
-      <div className="chart-plot">
-        <div className="chart-grid"><i /><i /><i /><i /><i /></div>
-        <svg viewBox="0 0 720 210" preserveAspectRatio="none" className="traffic-svg" role="img" aria-label="Incoming and blocked request traffic over the past 24 hours">
-          <defs>
-            <linearGradient id="incomingFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#0d9b8a" stopOpacity=".18" /><stop offset="100%" stopColor="#0d9b8a" stopOpacity="0" /></linearGradient>
-            <linearGradient id="blockedFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#ef8a63" stopOpacity=".12" /><stop offset="100%" stopColor="#ef8a63" stopOpacity="0" /></linearGradient>
-          </defs>
-          <path d="M0 148 C35 142 47 153 72 130 S119 112 144 123 S191 88 216 101 S263 116 288 90 S335 75 360 94 S407 105 432 68 S479 59 504 77 S551 94 576 58 S623 49 648 67 S695 42 720 31 L720 210 L0 210 Z" fill="url(#incomingFill)" />
-          <path d="M0 148 C35 142 47 153 72 130 S119 112 144 123 S191 88 216 101 S263 116 288 90 S335 75 360 94 S407 105 432 68 S479 59 504 77 S551 94 576 58 S623 49 648 67 S695 42 720 31" fill="none" stroke="#0d9b8a" strokeWidth="3" vectorEffect="non-scaling-stroke" />
-          <path d="M0 187 C37 184 48 190 72 177 S121 171 144 181 S192 158 216 168 S264 183 288 162 S336 156 360 170 S408 176 432 150 S480 145 504 158 S552 168 576 145 S624 140 648 153 S696 135 720 128 L720 210 L0 210 Z" fill="url(#blockedFill)" />
-          <path d="M0 187 C37 184 48 190 72 177 S121 171 144 181 S192 158 216 168 S264 183 288 162 S336 156 360 170 S408 176 432 150 S480 145 504 158 S552 168 576 145 S624 140 648 153 S696 135 720 128" fill="none" stroke="#ef8a63" strokeWidth="2" strokeDasharray="5 6" vectorEffect="non-scaling-stroke" />
-        </svg>
-        <div className="chart-ticks"><span>12 AM</span><span>4 AM</span><span>8 AM</span><span>12 PM</span><span>4 PM</span><span>8 PM</span><span>Now</span></div>
       </div>
     </div>
   );
@@ -172,7 +198,7 @@ function App() {
       .then(async ({ user: sessionUser }) => {
         setUser(sessionUser);
         setApiError("");
-        await loadApplications();
+        if (!sessionUser.mustChangePassword) await loadApplications();
       })
       .catch((cause: unknown) => {
         if (cause instanceof ApiError && cause.status === 401) return;
@@ -195,7 +221,7 @@ function App() {
     window.setTimeout(() => setToast(""), 2800);
   };
 
-  const canManageApplications = user?.role === "super_admin" || user?.role === "application_admin";
+  const canManageApplications = hasModulePermission(user, "applications", "operate");
 
   const openAddApplication = () => {
     if (!user) {
@@ -259,7 +285,7 @@ function App() {
   const initials = user?.email.slice(0, 2).toUpperCase() ?? "—";
   const pageTitle = activePage;
   const pageDescription = activePage === "Dashboard"
-    ? "Here's what's happening across your gateway today."
+    ? "Your self-hosted gateway capabilities, configuration and live checks."
     : activePage === "Applications"
       ? "Manage the applications protected and delivered by your gateway."
       : activePage === "IP Management"
@@ -296,9 +322,13 @@ function App() {
           {navigation.map((group) => (
             <div className="nav-group" key={group.label}>
               {group.label !== "Overview" && <div className="nav-heading">{group.label}</div>}
-              {group.items.map(({ label, icon: Icon, count }) => (
+              {group.items
+                .filter(({ label }) => label === "User Management"
+                  ? !user || user.role === "super_admin"
+                  : !user || !permissionForPage(label) || hasModulePermission(user, permissionForPage(label)!, "read"))
+                .map(({ label, icon: Icon }) => (
                 <button key={label} className={`nav-item ${activePage === label ? "active" : ""}`} onClick={() => { setActivePage(label); setMobileNavOpen(false); }}>
-                  <Icon size={17} strokeWidth={1.8} /><span>{label}</span>{label === "Applications" ? <small>{apps.length}</small> : count && <small>{count}</small>}
+                  <Icon size={17} strokeWidth={1.8} /><span>{label}</span>{label === "Applications" && user && !appsLoading && hasModulePermission(user, "applications", "read") && <small>{apps.length}</small>}
                 </button>
               ))}
             </div>
@@ -307,8 +337,7 @@ function App() {
         <div className="sidebar-bottom">
           <div className="plan-card">
             <div className="plan-card-icon"><Zap size={15} /></div>
-            <div><strong>Gateway status</strong><span>All systems operational</span></div>
-            <i className="live-dot" />
+            <div><strong>Deployment</strong><span>Self-hosted workspace</span></div>
           </div>
           <button className="nav-item support-item" onClick={() => notify("Support resources are coming soon")}><CircleHelp size={17} /><span>Help & support</span><ExternalLink size={13} /></button>
           <div className="profile-row">
@@ -324,8 +353,8 @@ function App() {
           <button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileNavOpen(true)}><Menu size={20} /></button>
           <div className="breadcrumbs"><span>Expedite Gateway</span><ChevronRight size={14} /><strong>{activePage}</strong></div>
           <div className="topbar-actions">
-            <div className="system-state"><i className="live-dot" /> Gateway healthy</div>
-            <button className="icon-button notification-button" aria-label="Notifications" onClick={() => notify("You're all caught up")}><Bell size={18} /><i /></button>
+            <div className="system-state">Self-hosted workspace</div>
+            <button className="icon-button notification-button" aria-label="Notifications" onClick={() => notify("Notifications are not configured yet.")}><Bell size={18} /></button>
             <div className="topbar-divider" />
             {user
               ? <button className="button button-secondary signin-button" onClick={() => void signOut()}>Sign out</button>
@@ -340,87 +369,22 @@ function App() {
               <h1>{pageTitle}</h1>
               <p>{pageDescription}</p>
             </div>
-            {["Dashboard", "Applications"].includes(activePage) && <div className="heading-actions">
-              <button className="button button-secondary" onClick={() => notify("Report export is being prepared")}><Download size={15} /> Export report</button>
+            {activePage === "Applications" && canManageApplications && <div className="heading-actions">
               <button className="button button-primary" onClick={openAddApplication}><Plus size={16} /> Add application</button>
             </div>}
           </div>
 
           {activePage === "Dashboard" ? (
-            <>
-              <section className="metric-grid" aria-label="Gateway metrics">
-                <MetricCard title="Total applications" value={user ? String(apps.length) : "—"} change="+2 this month" positive icon={Blocks} iconClass="teal" spark="0,28 18,22 32,26 47,14 63,20 78,10 94,15 120,4" />
-                <MetricCard title="Healthy backends" value="21" detail="of 24 servers" change="87.5% uptime" positive icon={Server} iconClass="blue" spark="0,22 14,18 29,22 44,10 59,16 75,13 91,7 108,12 120,4" />
-                <MetricCard title="Requests today" value="284.6k" change="+12.8% vs yesterday" positive icon={Activity} iconClass="purple" spark="0,31 14,25 28,28 43,16 59,21 74,12 90,17 105,6 120,10" />
-                <MetricCard title="Threats blocked" value="1,248" change="−8.2% vs yesterday" positive icon={ShieldCheck} iconClass="orange" spark="0,12 15,8 30,18 45,11 60,23 75,17 90,26 105,19 120,29" />
-              </section>
-
-              <section className="overview-grid">
-                <div className="panel traffic-panel">
-                  <div className="panel-heading">
-                    <div><h2>Traffic overview</h2><p>Requests processed across all applications</p></div>
-                    <button className="select-button" onClick={() => notify("Showing the last 24 hours")}>Last 24 hours <ChevronDown size={14} /></button>
-                  </div>
-                  <div className="traffic-summary">
-                    <div className="traffic-total">284,620 <span>requests</span></div>
-                    <div className="legend"><span><i className="legend-incoming" /> Incoming</span><span><i className="legend-blocked" /> Blocked</span></div>
-                  </div>
-                  <TrafficChart />
-                </div>
-                <div className="panel security-panel">
-                  <div className="panel-heading">
-                    <div><h2>Security events</h2><p>Latest activity from your gateway</p></div>
-                    <button className="text-button" onClick={() => setActivePage("Audit Logs")}>View all <ArrowRight size={14} /></button>
-                  </div>
-                  <div className="event-list">
-                    {securityEvents.map(({ icon: Icon, tone, title, detail, time }) => (
-                      <div className="event-row" key={title}>
-                        <div className={`event-icon ${tone}`}><Icon size={16} /></div>
-                        <div className="event-copy"><strong>{title}</strong><span>{detail}</span></div>
-                        <time>{time}</time>
-                      </div>
-                    ))}
-                  </div>
-                  <div className="security-footer"><span><i className="live-dot" /> Live monitoring active</span><button aria-label="More security options" className="plain-icon-button" onClick={() => notify("Security event options")}><Ellipsis size={18} /></button></div>
-                </div>
-              </section>
-
-              <section className="bottom-grid">
-                <div className="panel apps-panel">
-                  <div className="panel-heading">
-                    <div><h2>Applications</h2><p>Health and traffic across your services</p></div>
-                    <button className="text-button" onClick={() => setActivePage("Applications")}>View all <ArrowRight size={14} /></button>
-                  </div>
-                  <ApplicationTable
-                    apps={apps.slice(0, 4)}
-                    compact
-                    totalCount={apps.length}
-                    isLoading={appsLoading}
-                    emptyMessage={appsError || "No applications have been added."}
-                  />
-                </div>
-                <div className="panel health-panel">
-                  <div className="panel-heading"><div><h2>Gateway health</h2><p>Infrastructure performance</p></div><button className="plain-icon-button" aria-label="Gateway health options" onClick={() => notify("Health options")}><Ellipsis size={18} /></button></div>
-                  <div className="health-stat">
-                    <div className="health-label"><span>CPU usage</span><strong>34<span>%</span></strong></div>
-                    <div className="progress-track"><div className="progress-fill cpu-fill" style={{ width: "34%" }} /></div>
-                    <small><span>Normal</span><span>8 vCPU</span></small>
-                  </div>
-                  <div className="health-stat">
-                    <div className="health-label"><span>Memory usage</span><strong>62<span>%</span></strong></div>
-                    <div className="progress-track"><div className="progress-fill memory-fill" style={{ width: "62%" }} /></div>
-                    <small><span>Healthy</span><span>9.9 / 16 GB</span></small>
-                  </div>
-                  <div className="health-stat">
-                    <div className="health-label"><span>Network traffic</span><strong>1.8<span> GB/s</span></strong></div>
-                    <Sparkline color="#5368dc" points="0,24 15,20 30,26 45,14 60,18 75,8 90,15 105,5 120,10" />
-                    <small><span>Inbound + outbound</span><span><ArrowUpRight size={12} /> 8.4%</span></small>
-                  </div>
-                  <button className="health-link" onClick={() => setActivePage("Monitoring")}>Open monitoring <ArrowRight size={14} /></button>
-                </div>
-              </section>
-              <footer className="page-footer"><span><Clock3 size={13} /> Last updated just now</span><span>Expedite Gateway <b>·</b> v0.1.0</span></footer>
-            </>
+            <PlatformOverview
+              apps={apps}
+              appsLoading={appsLoading}
+              appsError={appsError}
+              user={user}
+              signedIn={Boolean(user)}
+              onOpenPage={setActivePage}
+              onAddApplication={openAddApplication}
+              onSignIn={() => setShowSignIn(true)}
+            />
           ) : activePage === "Applications" ? (
             <section className="panel applications-page-panel">
               <div className="apps-toolbar">
@@ -435,7 +399,7 @@ function App() {
                 apps={filteredApps}
                 isLoading={appsLoading}
                 emptyMessage={appsError || (search ? "No applications match your search." : "No applications have been added.")}
-                canManage={Boolean(canManageApplications)}
+                canManage={hasModulePermission(user, "applications", "admin")}
                 onRemove={removeApplication}
               />
               <div className="table-pagination"><span>Showing <strong>{filteredApps.length ? 1 : 0}–{filteredApps.length}</strong> of <strong>{filteredApps.length}</strong> applications</span><div><button aria-label="Previous page" disabled><ChevronLeft size={16} /></button><button className="page-number">1</button><button aria-label="Next page" disabled><ChevronRight size={16} /></button></div></div>
@@ -463,6 +427,12 @@ function App() {
               onSignIn={() => setShowSignIn(true)}
               onSessionExpired={handleSessionExpired}
             />
+          ) : activePage === "User Management" ? (
+            <UserManagementWorkspace
+              user={user}
+              onSignIn={() => setShowSignIn(true)}
+              onSessionExpired={handleSessionExpired}
+            />
           ) : (
             <section className="panel module-placeholder">
               <div className="module-icon"><Cloud size={24} /></div>
@@ -476,22 +446,106 @@ function App() {
         </div>
       </main>
       {showAddModal && <AddApplicationModal onClose={() => setShowAddModal(false)} onSubmit={addApplication} />}
-      {showSignIn && <SignInModal onClose={() => setShowSignIn(false)} onSuccess={(sessionUser) => { setUser(sessionUser); setApiError(""); setShowSignIn(false); void loadApplications(); notify("Signed in"); }} />}
+      {user?.mustChangePassword && <ChangePasswordModal onComplete={() => {
+        setUser((current) => current ? { ...current, mustChangePassword: false } : current);
+        void loadApplications();
+        notify("Password changed");
+      }} />}
+      {showSignIn && <SignInModal onClose={() => setShowSignIn(false)} onSuccess={(sessionUser) => { setUser(sessionUser); setApiError(""); setShowSignIn(false); if (!sessionUser.mustChangePassword) void loadApplications(); notify("Signed in"); }} />}
       {toast && <div role="status" className="toast"><ShieldCheck size={16} />{toast}</div>}
     </div>
   );
 }
 
-function MetricCard({ title, value, change, positive, icon: Icon, iconClass, spark, detail }: {
-  title: string; value: string; change: string; positive: boolean; icon: typeof Blocks; iconClass: string; spark: string; detail?: string;
+function PlatformOverview({
+  apps,
+  appsLoading,
+  appsError,
+  user,
+  signedIn,
+  onOpenPage,
+  onAddApplication,
+  onSignIn,
+}: {
+  apps: AppRecord[];
+  appsLoading: boolean;
+  appsError: string;
+  user: SessionUser | null;
+  signedIn: boolean;
+  onOpenPage: (page: string) => void;
+  onAddApplication: () => void;
+  onSignIn: () => void;
 }) {
   return (
-    <article className="metric-card">
-      <div className="metric-top"><div className={`metric-icon ${iconClass}`}><Icon size={17} strokeWidth={1.9} /></div><button className="plain-icon-button metric-more" aria-label={`${title} options`}><Ellipsis size={18} /></button></div>
-      <div className="metric-title">{title}</div>
-      <div className="metric-value">{value}{detail && <span className="metric-detail">{detail}</span>}</div>
-      <div className="metric-bottom"><span className={`metric-change ${positive ? "positive" : "negative"}`}>{positive ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}{change}</span><Sparkline color={iconClass === "orange" ? "#e78a64" : "#10a18f"} points={spark} /></div>
-    </article>
+    <div className="platform-overview">
+      <section className="platform-hero">
+        <div className="platform-hero-copy">
+          <span className="platform-hero-eyebrow"><i /> SELF-HOSTED SECURITY WORKSPACE</span>
+          <h2>One control plane.<br /><span>Built for your gateway.</span></h2>
+          <p>Manage application delivery and security from one place, with a clear view of what is live and what is still configuration.</p>
+          <div className="platform-hero-actions">
+            {(!user || hasModulePermission(user, "application_gateway", "read"))
+              ? <button className="button button-hero-primary" onClick={() => onOpenPage("Application Gateway")}>Explore gateway <ArrowRight size={15} /></button>
+              : <span className="button button-hero-secondary" aria-disabled="true">Gateway access not assigned</span>}
+            <button className="button button-hero-secondary" onClick={onAddApplication}><Plus size={15} /> Add application</button>
+          </div>
+        </div>
+        <div className="platform-hero-art" aria-hidden="true">
+          <div className="hero-orbit hero-orbit-one" />
+          <div className="hero-orbit hero-orbit-two" />
+          <div className="hero-logo"><img src="/Expedite-mark.png" alt="" /></div>
+          <span className="hero-art-label">EXPEDITE<br />GATEWAY</span>
+        </div>
+      </section>
+
+      <section className="platform-modules" aria-labelledby="platform-modules-title">
+        <div className="overview-section-heading">
+          <div><span className="overview-section-eyebrow">YOUR PLATFORM</span><h2 id="platform-modules-title">Gateway workspaces</h2></div>
+          <p>Open a module to manage its settings and activity.</p>
+        </div>
+        <div className="module-card-grid">
+          {platformModules.map(({ title, description, status, tone, icon: Icon, page, module }) => (
+            <article className="module-card" key={title}>
+              <div className="module-card-top">
+                <div className={`module-card-icon ${tone}`}><Icon size={19} strokeWidth={1.8} /></div>
+                <span className={`module-card-status ${tone}`}><i />{status}</span>
+              </div>
+              <h3>{title}</h3>
+              <p>{description}</p>
+              {page && (!user || (module && hasModulePermission(user, module, "read")))
+                ? <button className="module-card-link" onClick={() => onOpenPage(page)}>Open workspace <ArrowRight size={14} /></button>
+                : page
+                  ? <span className="module-card-roadmap">Access not assigned</span>
+                : <span className="module-card-roadmap">Planned for a future release</span>}
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="overview-lower-grid">
+        <div className="panel overview-apps-panel">
+          <div className="panel-heading">
+            <div><h2>Application inventory</h2><p>Applications saved in this workspace</p></div>
+            {(!user || hasModulePermission(user, "applications", "read")) && <button className="text-button" onClick={() => onOpenPage("Applications")}>Manage applications <ArrowRight size={14} /></button>}
+          </div>
+          <ApplicationTable
+            apps={apps.slice(0, 4)}
+            compact
+            totalCount={apps.length}
+            isLoading={appsLoading}
+            emptyMessage={appsError || (signedIn ? "No applications have been added." : "Sign in to view saved applications.")}
+          />
+          {!signedIn && !appsLoading && <button className="overview-sign-in" onClick={onSignIn}>Sign in to your workspace <ArrowRight size={13} /></button>}
+        </div>
+        <aside className="panel overview-notes-panel">
+          <div className="overview-notes-heading"><div className="overview-notes-icon"><ShieldCheck size={17} /></div><div><h2>Runtime clarity</h2><p>Know what is live</p></div></div>
+          <div className="overview-note-row"><span className="overview-note-dot active" /><p><strong>Compose WAF test origin</strong><span>OWASP CRS protects the UI only through the integrated Compose gateway; the direct dev preview bypasses it.</span></p></div>
+          <div className="overview-note-row"><span className="overview-note-dot preview" /><p><strong>NSG and load-balancer policies</strong><span>Saved settings are not applied to live traffic.</span></p></div>
+          <div className="overview-note-row"><span className="overview-note-dot planned" /><p><strong>API Management</strong><span>Listed as a roadmap module; not available yet.</span></p></div>
+          <button className="overview-monitoring-link" onClick={() => onOpenPage("Monitoring")}>View backend health and logs <ArrowRight size={14} /></button>
+        </aside>
+      </section>
+    </div>
   );
 }
 

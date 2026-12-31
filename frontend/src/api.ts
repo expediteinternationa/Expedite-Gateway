@@ -1,7 +1,23 @@
+export type PermissionModule =
+  | "applications"
+  | "application_gateway"
+  | "network_security"
+  | "ip_management"
+  | "port_management"
+  | "waf"
+  | "load_balancer"
+  | "edge_delivery"
+  | "traffic_manager"
+  | "monitoring";
+export type PermissionLevel = "none" | "read" | "operate" | "admin";
+export type ModulePermissions = Record<PermissionModule, PermissionLevel>;
+
 export type SessionUser = {
   id: string;
   email: string;
-  role: "super_admin" | "network_admin" | "security_admin" | "application_admin" | "monitoring_user";
+  role: "super_admin" | "network_admin" | "security_admin" | "application_admin" | "monitoring_user" | "custom_user";
+  permissions: ModulePermissions;
+  mustChangePassword: boolean;
 };
 
 export class ApiError extends Error {

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Clock3, LockKeyhole, Plus, Search, ShieldCheck, Trash2 } from "lucide-react";
-import { ApiError, apiRequest, type SessionUser } from "./api";
+import { ApiError, apiRequest, type PermissionModule, type SessionUser } from "./api";
+import { hasModulePermission } from "./permissions";
 
 type PolicyKind = "ip" | "domain" | "port";
 type RuleRecord = {
@@ -21,28 +22,28 @@ const policyConfig: Record<PolicyKind, {
   title: string;
   description: string;
   valueHeading: string;
-  roles: SessionUser["role"][];
+  module: PermissionModule;
 }> = {
   ip: {
     endpoint: "/api/ip-rules",
     title: "IP rules",
     description: "Save address and CIDR allow/block rules for inbound and outbound traffic.",
     valueHeading: "IP ADDRESS / CIDR",
-    roles: ["super_admin", "security_admin"],
+    module: "ip_management",
   },
   domain: {
     endpoint: "/api/domain-rules",
     title: "Website rules",
     description: "Save domain allow/block rules for visitors reaching hosted sites or users browsing out.",
     valueHeading: "DOMAIN",
-    roles: ["super_admin", "security_admin"],
+    module: "ip_management",
   },
   port: {
     endpoint: "/api/port-policies",
     title: "Port policies",
     description: "Record inbound and outbound TCP/UDP port allow/block policies.",
     valueHeading: "PORT / PROTOCOL",
-    roles: ["super_admin", "network_admin"],
+    module: "port_management",
   },
 };
 
@@ -52,6 +53,7 @@ const roleNames: Record<SessionUser["role"], string> = {
   security_admin: "Security Administrator",
   application_admin: "Application Administrator",
   monitoring_user: "Monitoring User",
+  custom_user: "Custom user",
 };
 
 export function PolicyWorkspace({
@@ -74,7 +76,9 @@ export function PolicyWorkspace({
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
-  const canWrite = user !== null && config.roles.includes(user.role);
+  const canRead = hasModulePermission(user, config.module, "read");
+  const canWrite = hasModulePermission(user, config.module, "operate");
+  const canDelete = hasModulePermission(user, config.module, "admin");
 
   useEffect(() => {
     if (!user) {
@@ -183,7 +187,7 @@ export function PolicyWorkspace({
                       {kind === "ip" && <td className="policy-muted">{rule.expires_at ? (Date.parse(rule.expires_at) <= Date.now() ? "Expired · " : "") + new Date(rule.expires_at).toLocaleString() : "Never"}</td>}
                       <td className="policy-muted">{rule.note || "—"}</td>
                       <td className="policy-muted">{new Date(rule.created_at).toLocaleDateString()}</td>
-                      <td>{canWrite && <button className="plain-icon-button delete-rule" aria-label={`Delete rule ${kind === "ip" ? rule.address_cidr : kind === "domain" ? rule.domain : rule.port}`} onClick={() => void deleteRule(rule)}><Trash2 size={15} /></button>}</td>
+                      <td>{canDelete && <button className="plain-icon-button delete-rule" aria-label={`Delete rule ${kind === "ip" ? rule.address_cidr : kind === "domain" ? rule.domain : rule.port}`} onClick={() => void deleteRule(rule)}><Trash2 size={15} /></button>}</td>
                     </tr>
                   ))}
                   {filteredRules.length === 0 && <tr><td className="policy-no-rules" colSpan={kind === "ip" ? 7 : 6}>{search ? "No rules match that search." : "No saved rules yet."}</td></tr>}
@@ -192,7 +196,8 @@ export function PolicyWorkspace({
             </div>
           )}
           {user && <div className="policy-footer"><span><ShieldCheck size={14} /> Signed in as {user.email} · {roleNames[user.role]}</span><span>{filteredRules.length} saved rule{filteredRules.length === 1 ? "" : "s"}</span></div>}
-          {user && !canWrite && <div className="policy-guidance"><LockKeyhole size={14} /> Your {roleNames[user.role]} role is read-only for this policy type.</div>}
+          {user && canRead && !canWrite && <div className="policy-guidance"><LockKeyhole size={14} /> Your access to this module is read-only.</div>}
+          {user && !canRead && <div className="policy-guidance"><LockKeyhole size={14} /> You do not have read access to this module.</div>}
         </div>
         <div className="policy-guidance"><Clock3 size={15} /><span>Stored rules are audit logged. Network enforcement is intentionally not enabled in this phase.</span></div>
       </section>

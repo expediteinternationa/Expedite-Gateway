@@ -14,12 +14,25 @@ services:
       - ./database/migrations/005-traffic-manager.sql:/docker-entrypoint-initdb.d/005-traffic-manager.sql:ro
       - ./database/migrations/006-network-security-groups.sql:/docker-entrypoint-initdb.d/006-network-security-groups.sql:ro
       - ./database/migrations/007-monitoring-events.sql:/docker-entrypoint-initdb.d/007-monitoring-events.sql:ro
+      - ./database/migrations/008-user-management.sql:/docker-entrypoint-initdb.d/008-user-management.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gateway -d expedite_gateway"]
       interval: 10s
       timeout: 5s
       retries: 5
     restart: unless-stopped
+
+  database-migrate:
+    image: postgres:16-alpine
+    environment:
+      DATABASE_URL: postgresql://gateway:${POSTGRES_PASSWORD}@database:5432/expedite_gateway
+    volumes:
+      - ./database/migrations/008-user-management.sql:/migrations/008-user-management.sql:ro
+    depends_on:
+      database:
+        condition: service_healthy
+    command: ["sh", "-c", "psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/008-user-management.sql"]
+    restart: "no"
 
   backend:
     build:
@@ -36,6 +49,8 @@ services:
     depends_on:
       database:
         condition: service_healthy
+      database-migrate:
+        condition: service_completed_successfully
     expose:
       - "3001"
     restart: unless-stopped
@@ -65,6 +80,8 @@ services:
     depends_on:
       database:
         condition: service_healthy
+      database-migrate:
+        condition: service_completed_successfully
 
   frontend:
     build:

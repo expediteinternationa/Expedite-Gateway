@@ -18,7 +18,7 @@ try {
   const passwordHash = await bcrypt.hash(password, 12);
   const result = await pool.query(
     `UPDATE users
-     SET password_hash = $2
+     SET password_hash = $2, must_change_password = false, updated_at = now()
      WHERE lower(email) = lower($1)
        AND role = 'super_admin'
        AND is_active = true

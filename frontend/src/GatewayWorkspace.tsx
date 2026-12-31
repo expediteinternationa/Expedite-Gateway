@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, Layers3, Plus, Search, ShieldCheck, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Check, Layers3, LockKeyhole, Pencil, Plus, Search, ShieldCheck, ToggleLeft, ToggleRight, Trash2 } from "lucide-react";
 import { ApiError, apiRequest, type SessionUser } from "./api";
+import { hasModulePermission, permissionForGatewayKind } from "./permissions";
 
 type GatewayKind =
   | "backend_pool"
@@ -39,7 +40,25 @@ type BackendHealthRecord = {
   lastCheckedAt?: string;
   intervalSeconds?: number;
 };
-type Field = { name: string; label: string; type: "text" | "number" | "select" | "textarea" | "checkbox"; placeholder?: string; min?: number; max?: number; defaultValue?: string | number; options?: { value: string; label: string }[]; referenceKind?: GatewayKind };
+type NsgRulePreview = {
+  name: string;
+  networkSecurityGroupName: string;
+  resourceScope: string;
+  defaultAction: "allow" | "deny";
+  direction: "inbound" | "outbound";
+  action: "allow" | "deny";
+  protocol: "tcp" | "udp" | "icmp" | "any";
+  sourceType: string;
+  sourceAddressPrefix: string;
+  sourcePortRange: string;
+  destinationType: string;
+  destinationAddressPrefix: string;
+  destinationPortRange: string;
+  priority: number;
+  enabled: boolean;
+  description?: string;
+};
+type Field = { name: string; label: string; type: "text" | "number" | "select" | "textarea" | "checkbox"; placeholder?: string; min?: number; max?: number; defaultValue?: string | number | boolean; options?: { value: string; label: string }[]; referenceKind?: GatewayKind };
 
 const gatewayTabs: { kind: GatewayKind; label: string }[] = [
   { kind: "backend_pool", label: "Backend pools" },
@@ -320,12 +339,13 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
   },
   network_security_group: {
     label: "Network security group",
-    description: "Create a group to organize inbound and outbound port-filtering rules.",
+    description: "Choose host and Docker enforcement scope and a default action for unmatched traffic.",
     endpoint: "/api/gateway-configs",
     roles: ["super_admin", "network_admin"],
     fields: [
-      { name: "resourceScope", label: "Association type", type: "select", options: [{ value: "subnet", label: "Subnet" }, { value: "network_interface", label: "Network interface" }] },
-      { name: "targetResource", label: "Target subnet or interface (optional)", type: "text", placeholder: "e.g. production-subnet" },
+      { name: "resourceScope", label: "Enforcement scope", type: "select", defaultValue: "host_and_docker", options: [{ value: "host_and_docker", label: "Host + Docker networks" }, { value: "host", label: "Host firewall" }, { value: "docker_network", label: "Docker network" }] },
+      { name: "targetResource", label: "Docker network or target (optional)", type: "text", placeholder: "e.g. expedite-gateway_default" },
+      { name: "defaultAction", label: "Default action for unmatched traffic", type: "select", defaultValue: "deny", options: [{ value: "deny", label: "Deny (recommended)" }, { value: "allow", label: "Allow" }] },
     ],
   },
   nsg_rule: {
@@ -337,7 +357,7 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
       { name: "networkSecurityGroupName", label: "Network security group", type: "select", referenceKind: "network_security_group" },
       { name: "direction", label: "Direction", type: "select", options: [{ value: "inbound", label: "Inbound" }, { value: "outbound", label: "Outbound" }] },
       { name: "priority", label: "Priority (100–4096; lower runs first)", type: "number", min: 100, max: 4096, placeholder: "100" },
-      { name: "protocol", label: "Protocol", type: "select", options: [{ value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }, { value: "any", label: "Any" }] },
+      { name: "protocol", label: "Protocol", type: "select", options: [{ value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }, { value: "icmp", label: "ICMP" }, { value: "any", label: "Any" }] },
       { name: "sourceType", label: "Source type", type: "select", options: [{ value: "ip", label: "IP" }, { value: "cidr", label: "CIDR" }, { value: "any", label: "Any" }, { value: "service", label: "Service" }] },
       { name: "sourceAddressPrefix", label: "Source address, range, or service tag", type: "text", placeholder: "203.0.113.10" },
       { name: "sourcePortRange", label: "Source port or range", type: "text", placeholder: "* or 1024-65535" },
@@ -357,6 +377,7 @@ const roleLabels: Record<SessionUser["role"], string> = {
   security_admin: "Security Administrator",
   application_admin: "Application Administrator",
   monitoring_user: "Monitoring User",
+  custom_user: "Custom user",
 };
 
 export function GatewayWorkspace({
@@ -382,12 +403,14 @@ export function GatewayWorkspace({
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
+  const [editingRecord, setEditingRecord] = useState<GatewayRecord | null>(null);
   const [showBackendHealth, setShowBackendHealth] = useState(false);
   useEffect(() => {
     setSelectedKind(defaultKind);
     setSearch("");
     setError("");
     setModalOpen(false);
+    setEditingRecord(null);
     setShowBackendHealth(false);
   }, [defaultKind]);
   const kinds = scope === "load-balancer"
@@ -395,7 +418,9 @@ export function GatewayWorkspace({
     : scope === "edge-delivery" ? edgeTabs : scope === "traffic-manager" ? trafficTabs : scope === "network-security-group" ? nsgTabs : gatewayTabs;
   const definition = definitions[selectedKind];
   const sectionTitle = pluralize(definition.label);
-  const canWrite = user !== null && definition.roles.includes(user.role);
+  const selectedModule = permissionForGatewayKind(selectedKind);
+  const canRead = hasModulePermission(user, selectedModule, "read");
+  const canWrite = hasModulePermission(user, selectedModule, "operate");
 
   useEffect(() => {
     if (!user) {
@@ -443,17 +468,35 @@ export function GatewayWorkspace({
     setSaving(true);
     setError("");
     try {
-      const saved = await apiRequest<{ config: GatewayRecord }>(definition.endpoint, {
-        method: "POST",
+      const saved = await apiRequest<{ config: GatewayRecord }>(editingRecord ? `/api/gateway-configs/${encodeURIComponent(editingRecord.id)}` : definition.endpoint, {
+        method: editingRecord ? "PUT" : "POST",
         body: JSON.stringify({ kind: selectedKind, name: String(form.get("name") ?? "").trim(), config }),
       });
-      setRecords((current) => [saved.config, ...current]);
+      setRecords((current) => editingRecord
+        ? current.map((record) => record.id === saved.config.id ? saved.config : record)
+        : [saved.config, ...current]);
       setModalOpen(false);
+      setEditingRecord(null);
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
       setError(cause instanceof Error ? cause.message : "Could not save this configuration.");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const toggleNsgRule = async (record: GatewayRecord) => {
+    const config = { ...record.config, enabled: record.config.enabled !== true };
+    setError("");
+    try {
+      const result = await apiRequest<{ config: GatewayRecord }>(`/api/gateway-configs/${encodeURIComponent(record.id)}`, {
+        method: "PUT",
+        body: JSON.stringify({ name: record.name, config }),
+      });
+      setRecords((current) => current.map((saved) => saved.id === record.id ? result.config : saved));
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      setError(cause instanceof Error ? cause.message : "Could not update this rule.");
     }
   };
 
@@ -468,10 +511,33 @@ export function GatewayWorkspace({
     }
   };
 
+  const previewNsgRule = async (form: FormData): Promise<NsgRulePreview> => {
+    const config = buildConfig("nsg_rule", form);
+    setSaving(true);
+    try {
+      const result = await apiRequest<{ preview: NsgRulePreview }>("/api/gateway-configs/nsg-rule-preview", {
+        method: "POST",
+        body: JSON.stringify({
+          name: String(form.get("name") ?? "").trim(),
+          config,
+          ...(editingRecord ? { excludeId: editingRecord.id } : {}),
+        }),
+      });
+      return result.preview;
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+      throw cause;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const nsgRules = records.filter((record) => record.kind === "nsg_rule");
+
   return (
     <>
       <section className="gateway-workspace">
-        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Listener, pool, and WAF records do not change request routing. Configured health probes perform read-only backend checks." : scope === "network-security-group" ? "NSG rules are saved and audited but not applied to Azure or a host firewall." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
+        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Listener, pool, and WAF records do not change request routing. Configured health probes perform read-only backend checks." : scope === "network-security-group" ? "NSG rules can be prepared and saved for Host + Docker scope, but no host firewall or Docker network is changed. Live default-deny enforcement remains disabled until safe management access is configured." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
         <div className={`gateway-layout ${scope === "load-balancer" ? "single" : ""}`}>
           {scope !== "load-balancer" && <nav className="gateway-tabs" aria-label={scope === "edge-delivery" ? "Edge Delivery configuration tabs" : scope === "traffic-manager" ? "Traffic Manager configuration tabs" : scope === "network-security-group" ? "Network Security Group configuration tabs" : "Application Gateway configuration tabs"}>
             {kinds.map(({ kind, label }) => (
@@ -482,13 +548,21 @@ export function GatewayWorkspace({
             {scope === "application-gateway" && <button className={`gateway-tab ${showBackendHealth ? "active" : ""}`} onClick={() => { setShowBackendHealth(true); setSearch(""); setError(""); }} aria-current={showBackendHealth ? "page" : undefined}>Backend health</button>}
           </nav>}
           {showBackendHealth && scope === "application-gateway" ? (
-            <BackendHealthWorkspace user={user} onSignIn={onSignIn} onSessionExpired={onSessionExpired} />
+            hasModulePermission(user, "application_gateway", "read")
+              ? <BackendHealthWorkspace user={user} onSignIn={onSignIn} onSessionExpired={onSessionExpired} />
+              : <div className="panel gateway-panel policy-empty"><LockKeyhole size={22} /><strong>Read access is not assigned</strong><span>Ask a Super Administrator to grant Application Gateway access.</span></div>
           ) : <div className="panel gateway-panel">
+            {scope === "network-security-group" && selectedKind === "nsg_rule" && user && <div className="nsg-rule-summary">
+              <NsgRuleMetric label="Allow rules" count={nsgRules.filter((record) => record.config.action === "allow").length} />
+              <NsgRuleMetric label="Deny rules" count={nsgRules.filter((record) => record.config.action === "deny").length} />
+              <NsgRuleMetric label="Enabled in preview" count={nsgRules.filter((record) => record.config.enabled === true).length} />
+              <span className="nsg-preview-badge">Host + Docker · Preview only</span>
+            </div>}
             <div className="gateway-toolbar">
               <div className="gateway-title"><div className="gateway-heading-icon"><Layers3 size={17} /></div><div><h2>{scope === "load-balancer" ? "Load balancers" : scope === "edge-delivery" ? `Edge Delivery · ${sectionTitle}` : scope === "traffic-manager" ? `Traffic Manager · ${sectionTitle}` : scope === "network-security-group" ? `Network Security Groups · ${sectionTitle}` : sectionTitle}</h2><p>{definition.description}</p></div></div>
               <div className="gateway-actions">
                 <label className="search-field gateway-search"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search..." aria-label="Search configurations" /></label>
-                {canWrite && <button className="button button-primary" onClick={() => setModalOpen(true)}><Plus size={15} /> Add {definition.label.toLowerCase()}</button>}
+                {canWrite && <button className="button button-primary" onClick={() => { setEditingRecord(null); setModalOpen(true); }}><Plus size={15} /> {selectedKind === "nsg_rule" ? "Create security rule" : `Add ${definition.label.toLowerCase()}`}</button>}
                 {!user && <button className="button button-primary" onClick={onSignIn}>Sign in to manage</button>}
               </div>
             </div>
@@ -497,6 +571,8 @@ export function GatewayWorkspace({
               <div className="policy-empty"><Layers3 size={22} /><strong>Sign in to view saved configurations</strong><span>{apiError || "Configuration records are available to authorized administrators."}</span><button className="button button-secondary" onClick={onSignIn}>Sign in</button></div>
             ) : loading ? (
               <div className="policy-empty"><span>Loading saved configurations…</span></div>
+            ) : !canRead ? (
+              <div className="policy-empty"><LockKeyhole size={22} /><strong>Read access is not assigned</strong><span>Ask a Super Administrator to grant access to this module.</span></div>
             ) : (
               <div className="table-scroll">
                 <table className="gateway-table">
@@ -507,8 +583,16 @@ export function GatewayWorkspace({
                         <td><strong className="policy-value">{record.name}</strong></td>
                         <td className="policy-muted">{summarize(record)}</td>
                         <td className="policy-muted">{new Date(record.created_at).toLocaleDateString()}</td>
-                        <td><span className="stored-badge"><i />Stored only</span></td>
-                        <td>{user && definitions[record.kind].roles.includes(user.role) && <button className="plain-icon-button delete-rule" aria-label={`Delete ${record.name}`} onClick={() => void removeConfig(record)}><Trash2 size={15} /></button>}</td>
+                        <td>{record.kind === "nsg_rule"
+                          ? <span className={`stored-badge ${record.config.enabled === true ? "rule-enabled" : ""}`}><i />{record.config.enabled === true ? "Enabled · preview" : "Disabled · preview"}</span>
+                          : <span className="stored-badge"><i />Stored only</span>}</td>
+                        <td>{user && hasModulePermission(user, permissionForGatewayKind(record.kind), "operate") && <div className="gateway-row-actions">
+                          {record.kind === "nsg_rule" && <>
+                            <button className="plain-icon-button" aria-label={`Edit ${record.name}`} title="Edit rule" onClick={() => { setEditingRecord(record); setError(""); setModalOpen(true); }}><Pencil size={14} /></button>
+                            <button className="plain-icon-button" aria-label={`${record.config.enabled === true ? "Disable" : "Enable"} ${record.name}`} title={record.config.enabled === true ? "Disable rule" : "Enable rule"} onClick={() => void toggleNsgRule(record)}>{record.config.enabled === true ? <ToggleRight size={17} /> : <ToggleLeft size={17} />}</button>
+                          </>}
+                          {hasModulePermission(user, permissionForGatewayKind(record.kind), "admin") && <button className="plain-icon-button delete-rule" aria-label={`Delete ${record.name}`} onClick={() => void removeConfig(record)}><Trash2 size={15} /></button>}
+                        </div>}</td>
                       </tr>
                     ))}
                     {visibleRecords.length === 0 && <tr><td className="policy-no-rules" colSpan={5}>{search ? "No configurations match that search." : `No saved ${sectionTitle.toLowerCase()} yet.`}</td></tr>}
@@ -517,6 +601,7 @@ export function GatewayWorkspace({
               </div>
             )}
             {user && <div className="policy-footer"><span><ShieldCheck size={14} /> Signed in as {user.email} · {roleLabels[user.role]}</span><span>{visibleRecords.length} {definition.label.toLowerCase()}{visibleRecords.length === 1 ? "" : "s"}</span></div>}
+            {user && canRead && !canWrite && <div className="policy-guidance"><LockKeyhole size={14} /> Read-only access: changes are not allowed.</div>}
           </div>}
         </div>
         {scope === "application-gateway" && !showBackendHealth && selectedKind === "waf_policy" && <WafRuleCoverage />}
@@ -529,6 +614,8 @@ export function GatewayWorkspace({
         error={error}
         onClose={() => setModalOpen(false)}
         onSubmit={saveConfig}
+        onPreview={selectedKind === "nsg_rule" ? previewNsgRule : undefined}
+        initialRecord={editingRecord ?? undefined}
       />}
     </>
   );
@@ -677,6 +764,7 @@ function buildConfig(kind: GatewayKind, form: FormData): GatewayConfig {
       return {
         resourceScope: value("resourceScope"),
         ...(value("targetResource") ? { targetResource: value("targetResource") } : {}),
+        defaultAction: value("defaultAction"),
       };
     case "nsg_rule":
       return {
@@ -724,7 +812,7 @@ function summarize(record: GatewayRecord): string {
     case "edge_waf": return `${config.endpointName} · ${config.mode} · ${config.ruleset}`;
     case "traffic_profile": return `${config.dnsName} · ${String(config.routingMethod).replace(/_/g, " ")} · TTL ${config.dnsTtlSeconds}s · ${config.monitorProtocol}:${config.monitorPort}${config.monitorPath}`;
     case "traffic_endpoint": return `${config.target} · ${config.endpointType} · priority ${config.priority} · weight ${config.weight}${config.geographicLocation ? ` · ${config.geographicLocation}` : ""}`;
-    case "network_security_group": return `${config.resourceScope}${config.targetResource ? ` · ${config.targetResource}` : " · not associated"}`;
+    case "network_security_group": return `${config.resourceScope}${config.targetResource ? ` · ${config.targetResource}` : ""} · default ${config.defaultAction ?? "deny"}`;
     case "nsg_rule": return `${config.direction} · ${String(config.protocol).toUpperCase()} · ${config.sourceType ?? "address"} ${config.sourceAddressPrefix}:${config.sourcePortRange} → ${config.destinationType ?? "address"} ${config.destinationAddressPrefix}:${config.destinationPortRange} · ${config.action} · priority ${config.priority} · ${config.enabled ? "enabled" : "disabled"}`;
   }
 }
@@ -837,35 +925,61 @@ function HealthMetric({ label, count, status }: { label: string; count: number; 
   );
 }
 
-function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit }: {
+function NsgRuleMetric({ label, count }: { label: string; count: number }) {
+  return <article className="nsg-rule-metric"><strong>{count}</strong><span>{label}</span></article>;
+}
+
+function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, onPreview, initialRecord }: {
   kind: GatewayKind;
   records: GatewayRecord[];
   saving: boolean;
   error: string;
   onClose: () => void;
   onSubmit: (data: FormData) => Promise<void>;
+  onPreview?: (data: FormData) => Promise<NsgRulePreview>;
+  initialRecord?: GatewayRecord;
 }) {
   const definition = definitions[kind];
+  const formRef = useRef<HTMLFormElement>(null);
+  const [preview, setPreview] = useState<NsgRulePreview | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const preparePreview = async () => {
+    const form = formRef.current;
+    if (!form || !onPreview || !form.reportValidity()) return;
+    setPreview(null);
+    setPreviewError("");
+    try {
+      setPreview(await onPreview(new FormData(form)));
+    } catch (cause) {
+      setPreviewError(cause instanceof Error ? cause.message : "Could not prepare this NSG rule.");
+    }
+  };
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <section className="modal-card gateway-modal" role="dialog" aria-modal="true" aria-labelledby="gateway-modal-title">
-        <div className="modal-heading"><div><div className="modal-icon"><Layers3 size={17} /></div><h2 id="gateway-modal-title">Add {definition.label.toLowerCase()}</h2><p>{definition.description}</p></div><button className="plain-icon-button" aria-label="Close" onClick={onClose}>×</button></div>
-        <form onSubmit={(event) => { event.preventDefault(); void onSubmit(new FormData(event.currentTarget)); }}>
-          <label className="form-label">{kind === "nsg_rule" ? "Rule name" : "Name"}<input required name="name" maxLength={100} placeholder={kind === "nsg_rule" ? "e.g. Allow-HTTPS" : `e.g. Production ${definition.label}`} autoFocus /></label>
+        <div className="modal-heading"><div><div className="modal-icon"><Layers3 size={17} /></div><h2 id="gateway-modal-title">{initialRecord ? `Edit ${definition.label.toLowerCase()}` : `Add ${definition.label.toLowerCase()}`}</h2><p>{definition.description}</p></div><button className="plain-icon-button" aria-label="Close" onClick={onClose}>×</button></div>
+        <form ref={formRef} onChange={() => { setPreview(null); setPreviewError(""); }} onSubmit={(event) => { event.preventDefault(); void onSubmit(new FormData(event.currentTarget)); }}>
+          <label className="form-label">{kind === "nsg_rule" ? "Rule name" : "Name"}<input required name="name" maxLength={100} placeholder={kind === "nsg_rule" ? "e.g. Allow-HTTPS" : `e.g. Production ${definition.label}`} defaultValue={initialRecord?.name} autoFocus /></label>
           <div className="gateway-form-fields">
             {definition.fields.map((field) => {
               const referenceOptions = field.referenceKind ? records.filter((record) => record.kind === field.referenceKind) : [];
+              const savedValue = initialRecord?.config[field.name];
+              const textDefault = typeof savedValue === "string" || typeof savedValue === "number"
+                ? savedValue
+                : typeof field.defaultValue === "string" || typeof field.defaultValue === "number"
+                  ? field.defaultValue
+                  : undefined;
               return <label className={`form-label ${field.type === "checkbox" ? "checkbox-field" : ""}`} key={field.name}>
                 {field.type === "checkbox"
-                  ? <><input type="checkbox" name={field.name} value="true" />{field.label}</>
+                  ? <><input type="checkbox" name={field.name} value="true" defaultChecked={initialRecord ? savedValue === true : field.defaultValue === true} />{field.label}</>
                   : <>{field.label}
-                    {field.type === "select" ? <select name={field.name} required={!field.label.includes("optional")} defaultValue={field.referenceKind ? "" : field.options?.[0]?.value}>
+                    {field.type === "select" ? <select name={field.name} required={!field.label.includes("optional")} defaultValue={String(savedValue ?? (field.referenceKind ? "" : field.defaultValue ?? field.options?.[0]?.value ?? ""))}>
                       {field.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                       {field.referenceKind && <><option value="">{referenceOptions.length ? "Select a saved item" : `Save a ${field.referenceKind.replace(/_/g, " ")} first`}</option>{referenceOptions.map((record) => <option key={record.id} value={record.name}>{record.name}</option>)}</>}
                     </select>
                       : field.type === "textarea"
-                        ? <textarea name={field.name} required={!field.label.includes("optional")} placeholder={field.placeholder} rows={4} />
-                        : <input name={field.name} type={field.type} required={!field.label.includes("optional")} min={field.min} max={field.max} maxLength={field.type === "text" ? 253 : undefined} placeholder={field.placeholder} defaultValue={field.defaultValue} />}</>}
+                        ? <textarea name={field.name} required={!field.label.includes("optional")} placeholder={field.placeholder} rows={4} defaultValue={textDefault} />
+                        : <input name={field.name} type={field.type} required={!field.label.includes("optional")} min={field.min} max={field.max} maxLength={field.type === "text" ? 253 : undefined} placeholder={field.placeholder} defaultValue={textDefault} />}</>}
               </label>;
             })}
           </div>
@@ -874,14 +988,23 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit }:
           {kind === "origin_group" && <p className="gateway-field-help">Use one HTTP(S) URL per line, followed by optional weight (1–100) and priority (1–5; 1 is highest).</p>}
           {kind === "edge_rule_set" && <p className="gateway-field-help">Actions use fixed, validated fields only; scripts and arbitrary header commands are not supported.</p>}
           {kind === "traffic_endpoint" && <p className="gateway-field-help">Geographic profiles require a location; subnet profiles require at least one source CIDR. Other routing methods ignore those optional selectors.</p>}
-          {kind === "nsg_rule" && <p className="gateway-field-help">Use an IP without a mask for IP, an IP/CIDR for CIDR, * for Any, a service tag for Service, or a container name/address for Container. Port selectors accept *, one port, or an inclusive range. Priorities must be unique within the selected NSG. Enabled is saved as configuration only; it does not apply a live firewall rule.</p>}
+          {kind === "nsg_rule" && <p className="gateway-field-help">IP accepts a single address with an optional /32 or /128; CIDR accepts a network range; Any requires *; Service accepts a service tag; Container accepts a name or address. Port selectors accept *, one port, or an inclusive range; ICMP requires * for both. Priorities must be unique within the selected NSG. Enabled is saved as configuration only; it does not apply a live firewall rule.</p>}
+          {kind === "nsg_rule" && onPreview && <button type="button" className="button button-secondary nsg-prepare-button" disabled={saving} onClick={() => void preparePreview()}>{saving ? "Preparing…" : "Prepare this NSG rule"}</button>}
+          {previewError && <div role="alert" className="policy-error">{previewError}</div>}
+          {preview && <section className="nsg-rule-preview" aria-label="NSG rule preview">
+            <strong>Rule preview · {preview.name}</strong>
+            <span>{preview.direction} · {preview.action.toUpperCase()} · {preview.protocol.toUpperCase()} · priority {preview.priority}</span>
+            <span>{preview.sourceType}: {preview.sourceAddressPrefix}:{preview.sourcePortRange} → {preview.destinationType}: {preview.destinationAddressPrefix}:{preview.destinationPortRange}</span>
+            <span>Scope: {preview.resourceScope.replace(/_/g, " ")} · unmatched traffic: {preview.defaultAction.toUpperCase()}</span>
+            <p>This is a configuration preview, not an active firewall or saved rule.</p>
+          </section>}
           {kind === "ssl_setting" && <div className="form-note"><AlertTriangle size={15} /><span>Enter a secret-store reference only. Do not paste or upload private keys in this form.</span></div>}
           {kind === "edge_tls" && <div className="form-note"><AlertTriangle size={15} /><span>Enter a secret-store reference only. Do not paste or upload private keys in this form.</span></div>}
           {kind === "waf_policy" && <div className="form-note"><AlertTriangle size={15} /><span>The local OWASP CRS runtime enforces its bundled rules. This saved policy does not alter runtime settings yet. Microsoft-specific ThreatIntel web-shell rules are not part of OWASP CRS.</span></div>}
           {kind === "edge_waf" && <div className="form-note"><AlertTriangle size={15} /><span>This saves edge WAF intent only; no WAF rules are currently loaded or enforced.</span></div>}
           {error && <div role="alert" className="policy-error">{error}</div>}
           <div className="form-note"><AlertTriangle size={15} /><span>Saved configurations are audited but are <strong>not deployed to live traffic</strong>.</span></div>
-          <div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary" disabled={saving}>{saving ? "Saving…" : "Save configuration"}</button></div>
+          <div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary" disabled={saving || (kind === "nsg_rule" && Boolean(onPreview) && !preview)}>{saving ? "Saving…" : kind === "nsg_rule" ? "Save rule" : "Save configuration"}</button></div>
         </form>
       </section>
     </div>

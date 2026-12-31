@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Activity, AlertTriangle, Clock3, Database, RefreshCw, Search, ShieldAlert, ShieldCheck, TerminalSquare } from "lucide-react";
 import { ApiError, apiRequest, type SessionUser } from "./api";
+import { hasModulePermission } from "./permissions";
 
 type MonitoringComponent = "application_gateway" | "nsg" | "waf" | "front_door";
 type MonitoringEvent = {
@@ -116,7 +117,7 @@ export function MonitoringWorkspace({
 
   const summary = data?.summary ?? emptySummary;
   const ingestionReady = data?.sources.selfHosted.status === "configured";
-  const canRunKql = user !== null && ["super_admin", "network_admin", "security_admin"].includes(user.role);
+  const canRunKql = hasModulePermission(user, "monitoring", "operate");
 
   const runQuery = async () => {
     setQueryLoading(true);

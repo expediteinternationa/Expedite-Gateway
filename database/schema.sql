@@ -6,7 +6,8 @@ DO $$ BEGIN
     'network_admin',
     'security_admin',
     'application_admin',
-    'monitoring_user'
+    'monitoring_user',
+    'custom_user'
   );
 EXCEPTION
   WHEN duplicate_object THEN NULL;
@@ -17,10 +18,14 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
   role user_role NOT NULL DEFAULT 'monitoring_user',
+  permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+  must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx ON users (lower(email));
 
 CREATE TABLE IF NOT EXISTS applications (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
