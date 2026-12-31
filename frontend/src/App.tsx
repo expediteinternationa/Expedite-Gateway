@@ -33,6 +33,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   Users,
   X,
   Zap,
@@ -44,23 +45,40 @@ import { PolicyWorkspace } from "./PolicyWorkspace";
 import { SignInModal } from "./SignInModal";
 
 type AppRecord = {
+  id: string;
   name: string;
   domain: string;
-  backends: number;
   access: "Internet + Intranet" | "Intranet Only" | "Internet Only";
-  status: "Healthy" | "Degraded" | "Disabled";
-  requests: string;
+  isEnabled: boolean;
   initials: string;
   color: string;
 };
 
-const initialApps: AppRecord[] = [
-  { name: "Public Website", domain: "www.expediteintl.in", backends: 3, access: "Internet + Intranet", status: "Healthy", requests: "128.4k", initials: "PW", color: "mint" },
-  { name: "HR Portal", domain: "hr.expediteintl.in", backends: 2, access: "Intranet Only", status: "Healthy", requests: "42.8k", initials: "HR", color: "lavender" },
-  { name: "Partner Connect", domain: "partners.expediteintl.in", backends: 2, access: "Internet + Intranet", status: "Degraded", requests: "31.6k", initials: "PC", color: "peach" },
-  { name: "Operations Console", domain: "ops.expediteintl.in", backends: 1, access: "Intranet Only", status: "Healthy", requests: "18.2k", initials: "OC", color: "blue" },
-  { name: "Legacy Reports", domain: "reports.expediteintl.in", backends: 0, access: "Internet Only", status: "Disabled", requests: "—", initials: "LR", color: "gray" },
-];
+type ApplicationApiRecord = {
+  id: string;
+  name: string;
+  domain: string;
+  access_mode: "internet_intranet" | "intranet_only" | "internet_only";
+  is_enabled: boolean;
+};
+
+const accessLabels: Record<ApplicationApiRecord["access_mode"], AppRecord["access"]> = {
+  internet_intranet: "Internet + Intranet",
+  intranet_only: "Intranet Only",
+  internet_only: "Internet Only",
+};
+
+function toAppRecord(record: ApplicationApiRecord): AppRecord {
+  return {
+    id: record.id,
+    name: record.name,
+    domain: record.domain,
+    access: accessLabels[record.access_mode],
+    isEnabled: record.is_enabled,
+    initials: record.name.slice(0, 2).toUpperCase(),
+    color: "blue",
+  };
+}
 
 const navigation = [
   { label: "Overview", items: [{ label: "Dashboard", icon: LayoutDashboard }, { label: "Applications", icon: Blocks, count: "12" }, { label: "Application Gateway", icon: Network }, { label: "Edge Delivery", icon: Globe2 }, { label: "Traffic Manager", icon: Globe2 }, { label: "Load Balancers", icon: SlidersHorizontal }, { label: "Backend Servers", icon: Server, count: "24" }] },
@@ -120,7 +138,9 @@ function TrafficChart() {
 
 function App() {
   const [activePage, setActivePage] = useState("Dashboard");
-  const [apps, setApps] = useState(initialApps);
+  const [apps, setApps] = useState<AppRecord[]>([]);
+  const [appsLoading, setAppsLoading] = useState(false);
+  const [appsError, setAppsError] = useState("");
   const [search, setSearch] = useState("");
   const [showAddModal, setShowAddModal] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -129,14 +149,36 @@ function App() {
   const [showSignIn, setShowSignIn] = useState(false);
   const [apiError, setApiError] = useState("");
 
+  const loadApplications = useCallback(async () => {
+    setAppsLoading(true);
+    try {
+      const result = await apiRequest<{ applications: ApplicationApiRecord[] }>("/api/applications");
+      setApps(result.applications.map(toAppRecord));
+      setAppsError("");
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) {
+        setApps([]);
+        setAppsError("Sign in to view applications.");
+        return;
+      }
+      setAppsError(cause instanceof Error ? cause.message : "Could not load applications.");
+    } finally {
+      setAppsLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     apiRequest<{ user: SessionUser }>("/api/auth/me")
-      .then(({ user: sessionUser }) => { setUser(sessionUser); setApiError(""); })
+      .then(async ({ user: sessionUser }) => {
+        setUser(sessionUser);
+        setApiError("");
+        await loadApplications();
+      })
       .catch((cause: unknown) => {
         if (cause instanceof ApiError && cause.status === 401) return;
         setApiError(cause instanceof Error ? cause.message : "The API is unavailable.");
       });
-  }, []);
+  }, [loadApplications]);
 
   const handleSessionExpired = useCallback(() => {
     setUser(null);
@@ -153,17 +195,54 @@ function App() {
     window.setTimeout(() => setToast(""), 2800);
   };
 
-  const addApplication = (formData: FormData) => {
+  const canManageApplications = user?.role === "super_admin" || user?.role === "application_admin";
+
+  const openAddApplication = () => {
+    if (!user) {
+      setShowSignIn(true);
+      return;
+    }
+    if (!canManageApplications) {
+      notify("Your role cannot manage applications.");
+      return;
+    }
+    setActivePage("Applications");
+    setShowAddModal(true);
+  };
+
+  const addApplication = async (formData: FormData) => {
     const name = String(formData.get("name") ?? "").trim();
     const domain = String(formData.get("domain") ?? "").trim();
     if (!name || !domain) return;
-    setApps((current) => [
-      { name, domain, backends: 0, access: "Intranet Only", status: "Disabled", requests: "—", initials: name.slice(0, 2).toUpperCase(), color: "blue" },
-      ...current,
-    ]);
-    setShowAddModal(false);
-    setActivePage("Applications");
-    notify("Application added to the workspace");
+    try {
+      const result = await apiRequest<{ application: ApplicationApiRecord }>("/api/applications", {
+        method: "POST",
+        body: JSON.stringify({ name, domain, access: "intranet_only" }),
+      });
+      setApps((current) => [toAppRecord(result.application), ...current]);
+      setAppsError("");
+      setShowAddModal(false);
+      setActivePage("Applications");
+      notify("Application added");
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) {
+        setShowAddModal(false);
+        setShowSignIn(true);
+      }
+      notify(cause instanceof Error ? cause.message : "Could not add the application.");
+    }
+  };
+
+  const removeApplication = async (app: AppRecord) => {
+    if (!window.confirm(`Remove ${app.name}? This permanently deletes the saved application.`)) return;
+    try {
+      await apiRequest<void>(`/api/applications/${encodeURIComponent(app.id)}`, { method: "DELETE" });
+      setApps((current) => current.filter((entry) => entry.id !== app.id));
+      notify("Application removed");
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) setShowSignIn(true);
+      notify(cause instanceof Error ? cause.message : "Could not remove the application.");
+    }
   };
 
   const signOut = async () => {
@@ -263,14 +342,14 @@ function App() {
             </div>
             {["Dashboard", "Applications"].includes(activePage) && <div className="heading-actions">
               <button className="button button-secondary" onClick={() => notify("Report export is being prepared")}><Download size={15} /> Export report</button>
-              <button className="button button-primary" onClick={() => { setActivePage("Applications"); setShowAddModal(true); }}><Plus size={16} /> Add application</button>
+              <button className="button button-primary" onClick={openAddApplication}><Plus size={16} /> Add application</button>
             </div>}
           </div>
 
           {activePage === "Dashboard" ? (
             <>
               <section className="metric-grid" aria-label="Gateway metrics">
-                <MetricCard title="Total applications" value={String(apps.length)} change="+2 this month" positive icon={Blocks} iconClass="teal" spark="0,28 18,22 32,26 47,14 63,20 78,10 94,15 120,4" />
+                <MetricCard title="Total applications" value={user ? String(apps.length) : "—"} change="+2 this month" positive icon={Blocks} iconClass="teal" spark="0,28 18,22 32,26 47,14 63,20 78,10 94,15 120,4" />
                 <MetricCard title="Healthy backends" value="21" detail="of 24 servers" change="87.5% uptime" positive icon={Server} iconClass="blue" spark="0,22 14,18 29,22 44,10 59,16 75,13 91,7 108,12 120,4" />
                 <MetricCard title="Requests today" value="284.6k" change="+12.8% vs yesterday" positive icon={Activity} iconClass="purple" spark="0,31 14,25 28,28 43,16 59,21 74,12 90,17 105,6 120,10" />
                 <MetricCard title="Threats blocked" value="1,248" change="−8.2% vs yesterday" positive icon={ShieldCheck} iconClass="orange" spark="0,12 15,8 30,18 45,11 60,23 75,17 90,26 105,19 120,29" />
@@ -312,7 +391,13 @@ function App() {
                     <div><h2>Applications</h2><p>Health and traffic across your services</p></div>
                     <button className="text-button" onClick={() => setActivePage("Applications")}>View all <ArrowRight size={14} /></button>
                   </div>
-                  <ApplicationTable apps={apps.slice(0, 4)} compact totalCount={apps.length} />
+                  <ApplicationTable
+                    apps={apps.slice(0, 4)}
+                    compact
+                    totalCount={apps.length}
+                    isLoading={appsLoading}
+                    emptyMessage={appsError || "No applications have been added."}
+                  />
                 </div>
                 <div className="panel health-panel">
                   <div className="panel-heading"><div><h2>Gateway health</h2><p>Infrastructure performance</p></div><button className="plain-icon-button" aria-label="Gateway health options" onClick={() => notify("Health options")}><Ellipsis size={18} /></button></div>
@@ -343,10 +428,16 @@ function App() {
                 <div className="apps-controls">
                   <label className="search-field"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search applications..." aria-label="Search applications" />{search && <button onClick={() => setSearch("")} aria-label="Clear search"><X size={14} /></button>}<kbd><Command size={10} /> K</kbd></label>
                   <button className="button button-secondary filter-button" onClick={() => notify("Filters: all access modes")}><Filter size={15} /> Filters <span className="filter-dot" /></button>
-                  <button className="button button-primary" onClick={() => setShowAddModal(true)}><Plus size={16} /> Add application</button>
+                  <button className="button button-primary" onClick={openAddApplication}><Plus size={16} /> Add application</button>
                 </div>
               </div>
-              <ApplicationTable apps={filteredApps} />
+              <ApplicationTable
+                apps={filteredApps}
+                isLoading={appsLoading}
+                emptyMessage={appsError || (search ? "No applications match your search." : "No applications have been added.")}
+                canManage={Boolean(canManageApplications)}
+                onRemove={removeApplication}
+              />
               <div className="table-pagination"><span>Showing <strong>{filteredApps.length ? 1 : 0}–{filteredApps.length}</strong> of <strong>{filteredApps.length}</strong> applications</span><div><button aria-label="Previous page" disabled><ChevronLeft size={16} /></button><button className="page-number">1</button><button aria-label="Next page" disabled><ChevronRight size={16} /></button></div></div>
             </section>
           ) : ["IP Management", "Network Policies", "Port Management"].includes(activePage) ? (
@@ -385,7 +476,7 @@ function App() {
         </div>
       </main>
       {showAddModal && <AddApplicationModal onClose={() => setShowAddModal(false)} onSubmit={addApplication} />}
-      {showSignIn && <SignInModal onClose={() => setShowSignIn(false)} onSuccess={(sessionUser) => { setUser(sessionUser); setApiError(""); setShowSignIn(false); notify("Signed in"); }} />}
+      {showSignIn && <SignInModal onClose={() => setShowSignIn(false)} onSuccess={(sessionUser) => { setUser(sessionUser); setApiError(""); setShowSignIn(false); void loadApplications(); notify("Signed in"); }} />}
       {toast && <div role="status" className="toast"><ShieldCheck size={16} />{toast}</div>}
     </div>
   );
@@ -404,23 +495,40 @@ function MetricCard({ title, value, change, positive, icon: Icon, iconClass, spa
   );
 }
 
-function ApplicationTable({ apps, compact = false, totalCount = apps.length }: { apps: AppRecord[]; compact?: boolean; totalCount?: number }) {
+function ApplicationTable({
+  apps,
+  compact = false,
+  totalCount = apps.length,
+  isLoading = false,
+  emptyMessage,
+  canManage = false,
+  onRemove,
+}: {
+  apps: AppRecord[];
+  compact?: boolean;
+  totalCount?: number;
+  isLoading?: boolean;
+  emptyMessage: string;
+  canManage?: boolean;
+  onRemove?: (app: AppRecord) => void;
+}) {
   return (
     <div className="table-scroll">
       <table className="app-table">
-        <thead><tr><th>APPLICATION</th><th>ACCESS</th><th>BACKENDS</th><th>REQUESTS <span className="sort-mark">↓</span></th><th>STATUS</th><th /></tr></thead>
+        <thead><tr><th>APPLICATION</th><th>ACCESS</th><th>BACKENDS</th><th>REQUESTS</th><th>STATUS</th><th /></tr></thead>
         <tbody>
           {apps.map((app) => (
-            <tr key={app.name}>
+            <tr key={app.id}>
               <td><div className="app-name-cell"><div className={`app-mark ${app.color}`}>{app.initials}</div><div><strong>{app.name}</strong><span>{app.domain}</span></div></div></td>
               <td><span className={`access-label ${app.access === "Intranet Only" ? "intranet" : ""}`}><i />{app.access}</span></td>
-              <td><span className="backend-count"><span className={`backend-dot ${app.status === "Degraded" ? "degraded" : app.status === "Disabled" ? "off" : ""}`} />{app.backends ? `${app.backends} servers` : "No servers"}</span></td>
-              <td className="request-number">{app.requests}</td>
-              <td><span className={`status-badge ${app.status.toLowerCase()}`}><i />{app.status}</span></td>
-              <td><button className="plain-icon-button row-menu" aria-label={`More options for ${app.name}`}><Ellipsis size={18} /></button></td>
+              <td><span className="backend-count">Not linked</span></td>
+              <td className="request-number">—</td>
+              <td><span className={`status-badge ${app.isEnabled ? "enabled" : "disabled"}`}><i />{app.isEnabled ? "Enabled" : "Disabled"}</span></td>
+              <td>{!compact && canManage && onRemove && <button className="plain-icon-button row-remove" aria-label={`Remove ${app.name}`} title="Remove application" onClick={() => onRemove(app)}><Trash2 size={16} /></button>}</td>
             </tr>
           ))}
-          {apps.length === 0 && <tr><td className="empty-row" colSpan={6}><Search size={18} /><strong>No applications found</strong><span>Try a different search term.</span></td></tr>}
+          {!isLoading && apps.length === 0 && <tr><td className="empty-row" colSpan={6}><Search size={18} /><strong>{emptyMessage}</strong></td></tr>}
+          {isLoading && <tr><td className="empty-row" colSpan={6}>Loading applications...</td></tr>}
         </tbody>
       </table>
       {compact && <div className="table-view-all"><span>Showing {apps.length} of {totalCount} applications</span></div>}

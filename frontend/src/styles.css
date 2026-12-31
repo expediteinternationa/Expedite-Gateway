@@ -162,8 +162,10 @@ h1{font-family:Manrope,sans-serif;color:#192f3e;font-weight:700;font-size:27px;l
 .sort-mark{color:#4b7f85;font-size:9px}
 .status-badge{display:inline-flex;align-items:center;gap:5px;padding:4px 6px;border-radius:12px;font-size:8px;font-weight:600}
 .status-badge i{width:5px;height:5px;border-radius:50%;background:currentColor}
-.status-badge.healthy{color:#198264;background:#eaf7f0}.status-badge.degraded{color:#ab741d;background:#fff6e3}.status-badge.disabled{color:#75828c;background:#f0f3f4}
+.status-badge.healthy,.status-badge.enabled{color:#198264;background:#eaf7f0}.status-badge.degraded{color:#ab741d;background:#fff6e3}.status-badge.disabled{color:#75828c;background:#f0f3f4}
 .row-menu{padding:3px}
+.row-remove{color:#a46464}
+.row-remove:hover{background:#fff0f0;color:#a52c2c}
 .table-view-all{padding:7px 0 1px;color:#98a4ac;font-size:8px}
 .text-button{border:0;background:transparent;color:#168879;font-size:9px;font-weight:600;display:inline-flex;align-items:center;gap:5px;padding:4px 0}
 .plain-icon-button{padding:4px}
@@ -186,6 +188,7 @@ h1{font-family:Manrope,sans-serif;color:#192f3e;font-weight:700;font-size:27px;l
 .filter-dot{height:5px;width:5px;border-radius:50%;background:#159a87}
 .applications-page-panel .app-table th{height:40px}
 .applications-page-panel .app-table td{height:61px}
+.applications-page-panel .row-remove{padding:6px}
 .applications-page-panel .app-name-cell{min-width:230px;gap:10px}
 .applications-page-panel .app-mark{width:32px;height:32px;font-size:9px}
 .applications-page-panel .app-name-cell strong{font-size:10px}

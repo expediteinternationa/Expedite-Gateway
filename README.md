@@ -12,7 +12,7 @@ Branded starter for Expedite International India’s unified application deliver
 - PostgreSQL schema for users, applications, network rules, gateway configuration records, and audit logs.
 - Docker Compose deployment for the frontend, API, and database.
 
-The dashboard still uses representative sample metrics and application rows. IP, domain, and port policy pages, along with the Application Gateway and Load Balancers pages, read and write authenticated records through the API. The Compose WAF runtime actively filters HTTP traffic to the Expedite Gateway UI using the bundled OWASP CRS rules in prevention mode. Other saved listener, backend, and WAF policy records do not yet change the runtime or protect additional applications. This is a local service; it does not connect to Azure or configure DNS, host firewalls, BunkerWeb, or HAProxy. Outbound website filtering requires a separate configured proxy or DNS service.
+The dashboard still uses representative sample metrics. The application inventory reads saved records from PostgreSQL; application creation and removal require a Super Administrator or Application Administrator and are audit logged. Backend counts and per-application request totals are not currently linked to application records. IP, domain, and port policy pages, along with the Application Gateway and Load Balancers pages, read and write authenticated records through the API. The Compose WAF runtime actively filters HTTP traffic to the Expedite Gateway UI using the bundled OWASP CRS rules in prevention mode. Other saved listener, backend, and WAF policy records do not yet change the runtime or protect additional applications. This is a local service; it does not connect to Azure or configure DNS, host firewalls, BunkerWeb, or HAProxy. Outbound website filtering requires a separate configured proxy or DNS service.
 
 The approved Expedite logo mark is in `frontend/public/Expedite-mark.png` and appears in the header and workspace switcher. The original full company wordmark is also preserved at `frontend/public/Expedite-logo.png`. Both supplied assets are used without modifying the artwork.
 
@@ -106,6 +106,7 @@ If that account already exists and its password needs changing, set a new, uniqu
 - `POST /api/auth/logout` and `GET /api/auth/me`.
 - `GET /api/applications` — authenticated application listing.
 - `POST /api/applications` — application or super administrator only; validates the domain, persists an initially disabled application, and records an audit event.
+- `DELETE /api/applications/:id` — application or super administrator only; permanently removes an application and records an audit event.
 - `GET/POST/DELETE /api/ip-rules` — authenticated reads; security or super administrator writes.
 - `GET/POST/DELETE /api/domain-rules` — authenticated reads; security or super administrator writes.
 - `GET/POST/DELETE /api/port-policies` — authenticated reads; network or super administrator writes.
@@ -145,3 +146,6 @@ Policy writes validate input and are transactionally audit logged. IP/CIDR rules
 ## Logo
 
 The UI uses the supplied compact logo mark alongside the Expedite Gateway product name. The complete company wordmark is preserved as a separate asset. Keep the original assets unchanged when adjusting placement or sizing.
+## ----------------------------------------------
+#docker compose --profile admin-reset run --build --rm admin-reset
+# docker compose --profile bootstrap run --build --rm admin-bootstrap

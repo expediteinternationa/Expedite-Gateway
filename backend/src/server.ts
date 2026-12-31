@@ -1095,6 +1095,54 @@ app.post(
   },
 );
 
+app.delete(
+  "/api/applications/:id",
+  requireAuth,
+  requireRoles("super_admin", "application_admin"),
+  async (req: AuthenticatedRequest, res, next) => {
+    const id = z.string().uuid().safeParse(req.params.id);
+    if (!id.success) {
+      res.status(400).json({ error: "Invalid application id" });
+      return;
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const deleted = await client.query(
+        "DELETE FROM applications WHERE id = $1 RETURNING id, name, domain",
+        [id.data],
+      );
+      if (deleted.rowCount === 0) {
+        await client.query("ROLLBACK");
+        res.status(404).json({ error: "Application not found" });
+        return;
+      }
+      await client.query(
+        `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
+         VALUES ($1, 'application.deleted', 'application', $2, $3::jsonb)`,
+        [
+          req.user!.sub,
+          deleted.rows[0].id,
+          JSON.stringify({ name: deleted.rows[0].name, domain: deleted.rows[0].domain }),
+        ],
+      );
+      await client.query("COMMIT");
+      res.status(204).end();
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        next(rollbackError);
+        return;
+      }
+      next(error);
+    } finally {
+      client.release();
+    }
+  },
+);
+
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   console.error("API request failed", error);
   if (res.headersSent) return;
