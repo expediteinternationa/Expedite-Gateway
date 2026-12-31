@@ -24,10 +24,22 @@ type GatewayKind =
   | "network_security_group"
   | "nsg_rule";
 type GatewayConfig = Record<string, string | number | boolean | GatewayTarget[] | string[] | undefined>;
-type GatewayTarget = { host: string; port: number; protocol: "http" | "https"; weight: number };
+type GatewayTarget = { name?: string; host: string; port: number; protocol: "http" | "https" | "tcp"; weight: number };
 type GatewayRecord = { id: string; kind: GatewayKind; name: string; config: GatewayConfig; created_at: string };
 type GatewayUser = SessionUser | null;
-type Field = { name: string; label: string; type: "text" | "number" | "select" | "textarea" | "checkbox"; placeholder?: string; min?: number; max?: number; options?: { value: string; label: string }[]; referenceKind?: GatewayKind };
+type BackendHealthRecord = {
+  poolName: string;
+  name: string;
+  host: string;
+  port: number;
+  protocol: "http" | "https" | "tcp";
+  status: "healthy" | "unhealthy" | "unknown";
+  result: string;
+  latencyMs?: number;
+  lastCheckedAt?: string;
+  intervalSeconds?: number;
+};
+type Field = { name: string; label: string; type: "text" | "number" | "select" | "textarea" | "checkbox"; placeholder?: string; min?: number; max?: number; defaultValue?: string | number; options?: { value: string; label: string }[]; referenceKind?: GatewayKind };
 
 const gatewayTabs: { kind: GatewayKind; label: string }[] = [
   { kind: "backend_pool", label: "Backend pools" },
@@ -82,7 +94,7 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
     description: "Group one or more application servers as routing targets.",
     endpoint: "/api/gateway-configs",
     roles: ["super_admin", "network_admin"],
-    fields: [{ name: "targets", label: "Backend targets (one per line)", type: "textarea", placeholder: "10.10.1.20:8080 1\nhttps://10.10.1.21:8443 3" }],
+    fields: [{ name: "targets", label: "Backend targets (one per line)", type: "textarea", placeholder: "Dform Web | http://10.0.0.11:80\nAaheli API | tcp://10.0.0.12:3000\nhttps://10.10.1.21:8443 3" }],
   },
   backend_setting: {
     label: "Backend setting",
@@ -104,12 +116,13 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
     roles: ["super_admin", "network_admin"],
     fields: [
       { name: "backendPoolName", label: "Backend pool", type: "select", referenceKind: "backend_pool" },
-      { name: "protocol", label: "Probe protocol", type: "select", options: [{ value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }] },
-      { name: "path", label: "Probe path", type: "text", placeholder: "/health" },
-      { name: "intervalSeconds", label: "Interval (seconds)", type: "number", min: 5, max: 300, placeholder: "30" },
-      { name: "timeoutSeconds", label: "Timeout (seconds)", type: "number", min: 1, max: 120, placeholder: "5" },
-      { name: "unhealthyThreshold", label: "Unhealthy threshold", type: "number", min: 1, max: 10, placeholder: "3" },
-      { name: "expectedStatusCode", label: "Expected HTTP status", type: "number", min: 200, max: 599, placeholder: "200" },
+      { name: "protocol", label: "Probe protocol", type: "select", options: [{ value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }, { value: "tcp", label: "TCP" }] },
+      { name: "path", label: "Probe path", type: "text", placeholder: "/health", defaultValue: "/health" },
+      { name: "intervalSeconds", label: "Interval (seconds)", type: "number", min: 5, max: 300, placeholder: "30", defaultValue: 30 },
+      { name: "timeoutSeconds", label: "Timeout (seconds)", type: "number", min: 1, max: 120, placeholder: "5", defaultValue: 5 },
+      { name: "unhealthyThreshold", label: "Unhealthy threshold", type: "number", min: 1, max: 10, placeholder: "3", defaultValue: 3 },
+      { name: "healthyThreshold", label: "Healthy threshold", type: "number", min: 1, max: 10, placeholder: "2", defaultValue: 2 },
+      { name: "expectedStatusCode", label: "Expected HTTP status", type: "number", min: 200, max: 599, placeholder: "200", defaultValue: 200 },
     ],
   },
   listener: {
@@ -317,7 +330,7 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
   },
   nsg_rule: {
     label: "NSG rule",
-    description: "Define priority-ordered inbound or outbound rules using protocol, port ranges, and IP/CIDR selectors.",
+    description: "Define priority-ordered inbound or outbound allow/deny rules with explicit source and destination selectors.",
     endpoint: "/api/gateway-configs",
     roles: ["super_admin", "network_admin"],
     fields: [
@@ -325,12 +338,15 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
       { name: "direction", label: "Direction", type: "select", options: [{ value: "inbound", label: "Inbound" }, { value: "outbound", label: "Outbound" }] },
       { name: "priority", label: "Priority (100–4096; lower runs first)", type: "number", min: 100, max: 4096, placeholder: "100" },
       { name: "protocol", label: "Protocol", type: "select", options: [{ value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }, { value: "any", label: "Any" }] },
-      { name: "sourceAddressPrefix", label: "Source address (IP/CIDR or *)", type: "text", placeholder: "*" },
+      { name: "sourceType", label: "Source type", type: "select", options: [{ value: "ip", label: "IP" }, { value: "cidr", label: "CIDR" }, { value: "any", label: "Any" }, { value: "service", label: "Service" }] },
+      { name: "sourceAddressPrefix", label: "Source address, range, or service tag", type: "text", placeholder: "203.0.113.10" },
       { name: "sourcePortRange", label: "Source port or range", type: "text", placeholder: "* or 1024-65535" },
-      { name: "destinationAddressPrefix", label: "Destination address (IP/CIDR or *)", type: "text", placeholder: "*" },
+      { name: "destinationType", label: "Destination type", type: "select", options: [{ value: "ip", label: "IP" }, { value: "cidr", label: "CIDR" }, { value: "any", label: "Any" }, { value: "container", label: "Container" }] },
+      { name: "destinationAddressPrefix", label: "Destination address or container", type: "text", placeholder: "10.0.0.10" },
       { name: "destinationPortRange", label: "Destination port or range", type: "text", placeholder: "443 or 8000-8100" },
       { name: "action", label: "Action", type: "select", options: [{ value: "allow", label: "Allow" }, { value: "deny", label: "Deny" }] },
       { name: "description", label: "Description (optional)", type: "text", placeholder: "Allow HTTPS from the partner network" },
+      { name: "enabled", label: "Enabled", type: "checkbox" },
     ],
   },
 };
@@ -366,11 +382,13 @@ export function GatewayWorkspace({
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
+  const [showBackendHealth, setShowBackendHealth] = useState(false);
   useEffect(() => {
     setSelectedKind(defaultKind);
     setSearch("");
     setError("");
     setModalOpen(false);
+    setShowBackendHealth(false);
   }, [defaultKind]);
   const kinds = scope === "load-balancer"
     ? [{ kind: "load_balancer" as const, label: "Load balancers" }]
@@ -453,16 +471,19 @@ export function GatewayWorkspace({
   return (
     <>
       <section className="gateway-workspace">
-        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Saved listener, pool, and WAF policy records do not change the live runtime yet." : scope === "network-security-group" ? "NSG rules are saved and audited but not applied to Azure or a host firewall." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
+        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Listener, pool, and WAF records do not change request routing. Configured health probes perform read-only backend checks." : scope === "network-security-group" ? "NSG rules are saved and audited but not applied to Azure or a host firewall." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
         <div className={`gateway-layout ${scope === "load-balancer" ? "single" : ""}`}>
           {scope !== "load-balancer" && <nav className="gateway-tabs" aria-label={scope === "edge-delivery" ? "Edge Delivery configuration tabs" : scope === "traffic-manager" ? "Traffic Manager configuration tabs" : scope === "network-security-group" ? "Network Security Group configuration tabs" : "Application Gateway configuration tabs"}>
             {kinds.map(({ kind, label }) => (
-              <button key={kind} className={`gateway-tab ${selectedKind === kind ? "active" : ""}`} onClick={() => { setSelectedKind(kind); setSearch(""); setError(""); }} aria-current={selectedKind === kind ? "page" : undefined}>
+              <button key={kind} className={`gateway-tab ${!showBackendHealth && selectedKind === kind ? "active" : ""}`} onClick={() => { setShowBackendHealth(false); setSelectedKind(kind); setSearch(""); setError(""); }} aria-current={!showBackendHealth && selectedKind === kind ? "page" : undefined}>
                 {label}
               </button>
             ))}
+            {scope === "application-gateway" && <button className={`gateway-tab ${showBackendHealth ? "active" : ""}`} onClick={() => { setShowBackendHealth(true); setSearch(""); setError(""); }} aria-current={showBackendHealth ? "page" : undefined}>Backend health</button>}
           </nav>}
-          <div className="panel gateway-panel">
+          {showBackendHealth && scope === "application-gateway" ? (
+            <BackendHealthWorkspace user={user} onSignIn={onSignIn} onSessionExpired={onSessionExpired} />
+          ) : <div className="panel gateway-panel">
             <div className="gateway-toolbar">
               <div className="gateway-title"><div className="gateway-heading-icon"><Layers3 size={17} /></div><div><h2>{scope === "load-balancer" ? "Load balancers" : scope === "edge-delivery" ? `Edge Delivery · ${sectionTitle}` : scope === "traffic-manager" ? `Traffic Manager · ${sectionTitle}` : scope === "network-security-group" ? `Network Security Groups · ${sectionTitle}` : sectionTitle}</h2><p>{definition.description}</p></div></div>
               <div className="gateway-actions">
@@ -496,10 +517,10 @@ export function GatewayWorkspace({
               </div>
             )}
             {user && <div className="policy-footer"><span><ShieldCheck size={14} /> Signed in as {user.email} · {roleLabels[user.role]}</span><span>{visibleRecords.length} {definition.label.toLowerCase()}{visibleRecords.length === 1 ? "" : "s"}</span></div>}
-          </div>
+          </div>}
         </div>
-        {scope === "application-gateway" && selectedKind === "waf_policy" && <WafRuleCoverage />}
-        <div className="policy-guidance"><Check size={14} /><span>{scope === "load-balancer" ? "Load balancer policies are stored separately from Application Gateway listeners and routing rules." : scope === "edge-delivery" ? "Edge Delivery is a self-hosted configuration workspace inspired by Azure Front Door concepts. These saved policies do not provide a CDN or affect live traffic." : scope === "traffic-manager" ? "Traffic Manager records define DNS-routing intent only; no DNS records are published and no health checks or traffic steering run." : scope === "network-security-group" ? "NSG rules are saved and audited only; no Azure NSG or host firewall is changed." : "Load Balancers has its own separate navigation page and configuration records."}</span></div>
+        {scope === "application-gateway" && !showBackendHealth && selectedKind === "waf_policy" && <WafRuleCoverage />}
+        <div className="policy-guidance"><Check size={14} /><span>{scope === "load-balancer" ? "Load balancer policies are stored separately from Application Gateway listeners and routing rules." : scope === "edge-delivery" ? "Edge Delivery is a self-hosted configuration workspace inspired by Azure Front Door concepts. These saved policies do not provide a CDN or affect live traffic." : scope === "traffic-manager" ? "Traffic Manager records define DNS-routing intent only; no DNS records are published and no health checks or traffic steering run." : scope === "network-security-group" ? "NSG rules are saved and audited only; no Azure NSG or host firewall is changed." : scope === "application-gateway" ? "Backend health shows real HTTP, HTTPS, or TCP probes for configured pool targets; it does not enable or remove targets from live traffic routing." : "Load Balancers has its own separate navigation page and configuration records."}</span></div>
       </section>
       {modalOpen && <GatewayConfigModal
         kind={selectedKind}
@@ -520,7 +541,11 @@ function buildConfig(kind: GatewayKind, form: FormData): GatewayConfig {
   switch (kind) {
     case "backend_pool": {
       const targets = value("targets").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line): GatewayTarget => {
-        const [address, weightText, ...extras] = line.split(/\s+/);
+        const separator = line.indexOf("|");
+        const name = separator >= 0 ? line.slice(0, separator).trim() : undefined;
+        const targetText = separator >= 0 ? line.slice(separator + 1).trim() : line;
+        if (separator >= 0 && !name) throw new Error(`Enter a backend name before |: ${line}`);
+        const [address, weightText, ...extras] = targetText.split(/\s+/);
         const weight = weightText ? Number(weightText) : 1;
         if (extras.length || !Number.isInteger(weight) || weight < 1 || weight > 100) {
           throw new Error(`Use a backend address and optional weight from 1 to 100: ${line}`);
@@ -531,13 +556,14 @@ function buildConfig(kind: GatewayKind, form: FormData): GatewayConfig {
         } catch {
           throw new Error(`Invalid backend target: ${line}`);
         }
-        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
-          throw new Error(`Use a backend address and optional port only: ${line}`);
+        if (!["http:", "https:", "tcp:"].includes(url.protocol) || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+          throw new Error(`Use an HTTP, HTTPS, or TCP backend address and optional weight: ${line}`);
         }
-        const protocol = url.protocol === "https:" ? "https" : "http";
+        const protocol: GatewayTarget["protocol"] = url.protocol === "https:" ? "https" : url.protocol === "tcp:" ? "tcp" : "http";
         const host = url.hostname.replace(/^\[|\]$/g, "");
+        if (protocol === "tcp" && !url.port) throw new Error(`TCP backend targets require an explicit port: ${line}`);
         const port = url.port ? Number(url.port) : protocol === "https" ? 443 : 80;
-        return { host, port, protocol, weight };
+        return { ...(name ? { name } : {}), host, port, protocol, weight };
       });
       if (targets.length === 0) throw new Error("Enter at least one backend target.");
       return { targets };
@@ -545,7 +571,7 @@ function buildConfig(kind: GatewayKind, form: FormData): GatewayConfig {
     case "backend_setting":
       return { protocol: value("protocol"), port: number("port"), connectionTimeoutSeconds: number("connectionTimeoutSeconds"), requestTimeoutSeconds: number("requestTimeoutSeconds"), cookieAffinity: checkbox("cookieAffinity") };
     case "health_probe":
-      return { backendPoolName: value("backendPoolName"), protocol: value("protocol"), path: value("path"), intervalSeconds: number("intervalSeconds"), timeoutSeconds: number("timeoutSeconds"), unhealthyThreshold: number("unhealthyThreshold"), expectedStatusCode: number("expectedStatusCode") };
+      return { backendPoolName: value("backendPoolName"), protocol: value("protocol"), path: value("path"), intervalSeconds: number("intervalSeconds"), timeoutSeconds: number("timeoutSeconds"), unhealthyThreshold: number("unhealthyThreshold"), healthyThreshold: number("healthyThreshold"), expectedStatusCode: number("expectedStatusCode") };
     case "listener":
       return { host: value("host"), protocol: value("protocol"), port: number("port"), ...(value("sslSettingName") ? { sslSettingName: value("sslSettingName") } : {}) };
     case "routing_rule":
@@ -658,12 +684,15 @@ function buildConfig(kind: GatewayKind, form: FormData): GatewayConfig {
         direction: value("direction"),
         priority: number("priority"),
         protocol: value("protocol"),
+        sourceType: value("sourceType"),
         sourceAddressPrefix: value("sourceAddressPrefix"),
         sourcePortRange: value("sourcePortRange"),
+        destinationType: value("destinationType"),
         destinationAddressPrefix: value("destinationAddressPrefix"),
         destinationPortRange: value("destinationPortRange"),
         action: value("action"),
         ...(value("description") ? { description: value("description") } : {}),
+        enabled: checkbox("enabled"),
       };
   }
 }
@@ -696,8 +725,116 @@ function summarize(record: GatewayRecord): string {
     case "traffic_profile": return `${config.dnsName} · ${String(config.routingMethod).replace(/_/g, " ")} · TTL ${config.dnsTtlSeconds}s · ${config.monitorProtocol}:${config.monitorPort}${config.monitorPath}`;
     case "traffic_endpoint": return `${config.target} · ${config.endpointType} · priority ${config.priority} · weight ${config.weight}${config.geographicLocation ? ` · ${config.geographicLocation}` : ""}`;
     case "network_security_group": return `${config.resourceScope}${config.targetResource ? ` · ${config.targetResource}` : " · not associated"}`;
-    case "nsg_rule": return `${config.direction} · ${String(config.protocol).toUpperCase()} · ${config.sourceAddressPrefix}:${config.sourcePortRange} → ${config.destinationAddressPrefix}:${config.destinationPortRange} · ${config.action} · priority ${config.priority}`;
+    case "nsg_rule": return `${config.direction} · ${String(config.protocol).toUpperCase()} · ${config.sourceType ?? "address"} ${config.sourceAddressPrefix}:${config.sourcePortRange} → ${config.destinationType ?? "address"} ${config.destinationAddressPrefix}:${config.destinationPortRange} · ${config.action} · priority ${config.priority} · ${config.enabled ? "enabled" : "disabled"}`;
   }
+}
+
+function BackendHealthWorkspace({ user, onSignIn, onSessionExpired }: {
+  user: GatewayUser;
+  onSignIn: () => void;
+  onSessionExpired: () => void;
+}) {
+  const [backends, setBackends] = useState<BackendHealthRecord[]>([]);
+  const [lastHealthCheckAt, setLastHealthCheckAt] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!user) {
+      setBackends([]);
+      setLoading(false);
+      return;
+    }
+    let active = true;
+    let sessionExpired = false;
+    const load = async () => {
+      if (!active || sessionExpired) return;
+      try {
+        const result = await apiRequest<{ backends: BackendHealthRecord[]; lastHealthCheckAt: string | null }>("/api/backend-health");
+        if (!active) return;
+        setBackends(result.backends);
+        setLastHealthCheckAt(result.lastHealthCheckAt);
+        setError("");
+      } catch (cause) {
+        if (!active) return;
+        if (cause instanceof ApiError && cause.status === 401) {
+          sessionExpired = true;
+          onSessionExpired();
+        }
+        setError(cause instanceof Error ? cause.message : "Could not load backend health.");
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 5_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [user, onSessionExpired]);
+
+  const counts = {
+    healthy: backends.filter((backend) => backend.status === "healthy").length,
+    unhealthy: backends.filter((backend) => backend.status === "unhealthy").length,
+    unknown: backends.filter((backend) => backend.status === "unknown").length,
+  };
+  const lastCheckLabel = lastHealthCheckAt ? new Date(lastHealthCheckAt).toLocaleString() : "Not checked yet";
+  const intervals = [...new Set(backends.map((backend) => backend.intervalSeconds).filter((value): value is number => value !== undefined))].sort((a, b) => a - b);
+
+  return (
+    <section className="panel gateway-panel backend-health-panel">
+      <div className="backend-health-heading">
+        <div><h2>Backend Health</h2><p>Live checks for targets in configured backend pools and health probes.</p></div>
+        <span className="backend-health-live"><i />Live · refreshes every 5 seconds</span>
+      </div>
+      {!user ? (
+        <div className="policy-empty"><strong>Sign in to view backend health</strong><button className="button button-secondary" onClick={onSignIn}>Sign in</button></div>
+      ) : (
+        <>
+          <div className="backend-health-metrics" aria-label="Backend health totals">
+            <HealthMetric label="Healthy" count={counts.healthy} status="healthy" />
+            <HealthMetric label="Unhealthy" count={counts.unhealthy} status="unhealthy" />
+            <HealthMetric label="Unknown" count={counts.unknown} status="unknown" />
+          </div>
+          {error && <div role="alert" className="policy-error">{error}</div>}
+          {loading ? <div className="policy-empty"><span>Loading backend health…</span></div> : backends.length === 0 ? (
+            <div className="policy-empty"><strong>No backend targets configured</strong><span>Add a backend pool and a health probe in the Application Gateway tabs to start real checks.</span></div>
+          ) : (
+            <div className="backend-health-list" aria-live="polite">
+              {backends.map((backend) => (
+                <article className="backend-health-row" key={`${backend.poolName}:${backend.name}:${backend.host}:${backend.port}`}>
+                  <span className={`backend-health-heart ${backend.status}`} role="img" aria-label={backend.status}>♥</span>
+                  <div className="backend-health-target">
+                    <strong>{backend.name}</strong>
+                    <span>{backend.protocol.toUpperCase()}://{backend.host}:{backend.port} · Pool: {backend.poolName}</span>
+                  </div>
+                  <div className="backend-health-result">
+                    <span className={`backend-health-status ${backend.status}`}>{backend.status}</span>
+                    <span>{backend.latencyMs === undefined ? backend.result : `${backend.latencyMs} ms · ${backend.result}`}</span>
+                  </div>
+                  <span className="backend-health-probe">{backend.intervalSeconds ? `${backend.intervalSeconds}s interval` : "No probe"}</span>
+                </article>
+              ))}
+            </div>
+          )}
+          <div className="backend-health-footer">
+            <span>Last health check: <strong>{lastCheckLabel}</strong></span>
+            <span>{intervals.length ? `Probe interval: ${intervals.map((interval) => `${interval}s`).join(", ")}` : "No health probes configured"}</span>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function HealthMetric({ label, count, status }: { label: string; count: number; status: BackendHealthRecord["status"] }) {
+  return (
+    <article className={`backend-health-metric ${status}`}>
+      <span className={`backend-health-heart ${status}`} aria-hidden="true">♥</span>
+      <div><strong>{count}</strong><span>{label}</span></div>
+    </article>
+  );
 }
 
 function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit }: {
@@ -714,7 +851,7 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit }:
       <section className="modal-card gateway-modal" role="dialog" aria-modal="true" aria-labelledby="gateway-modal-title">
         <div className="modal-heading"><div><div className="modal-icon"><Layers3 size={17} /></div><h2 id="gateway-modal-title">Add {definition.label.toLowerCase()}</h2><p>{definition.description}</p></div><button className="plain-icon-button" aria-label="Close" onClick={onClose}>×</button></div>
         <form onSubmit={(event) => { event.preventDefault(); void onSubmit(new FormData(event.currentTarget)); }}>
-          <label className="form-label">Name<input required name="name" maxLength={100} placeholder={`e.g. Production ${definition.label}`} autoFocus /></label>
+          <label className="form-label">{kind === "nsg_rule" ? "Rule name" : "Name"}<input required name="name" maxLength={100} placeholder={kind === "nsg_rule" ? "e.g. Allow-HTTPS" : `e.g. Production ${definition.label}`} autoFocus /></label>
           <div className="gateway-form-fields">
             {definition.fields.map((field) => {
               const referenceOptions = field.referenceKind ? records.filter((record) => record.kind === field.referenceKind) : [];
@@ -728,15 +865,16 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit }:
                     </select>
                       : field.type === "textarea"
                         ? <textarea name={field.name} required={!field.label.includes("optional")} placeholder={field.placeholder} rows={4} />
-                        : <input name={field.name} type={field.type} required={!field.label.includes("optional")} min={field.min} max={field.max} maxLength={field.type === "text" ? 253 : undefined} placeholder={field.placeholder} />}</>}
+                        : <input name={field.name} type={field.type} required={!field.label.includes("optional")} min={field.min} max={field.max} maxLength={field.type === "text" ? 253 : undefined} placeholder={field.placeholder} defaultValue={field.defaultValue} />}</>}
               </label>;
             })}
           </div>
-          {kind === "backend_pool" && <p className="gateway-field-help">Use one host:port per line. Add an optional space and weight (1–100) for weighted round robin. HTTPS is supported.</p>}
+          {kind === "backend_pool" && <p className="gateway-field-help">Use one HTTP(S) or TCP target per line. Add a backend name as <code>Name | target</code>; add an optional weight after the target. TCP targets require an explicit port.</p>}
+          {kind === "health_probe" && <p className="gateway-field-help">Checks start automatically for targets in the selected pool. HTTP/HTTPS probes use the path and expected status; TCP probes test whether the port accepts a connection. Status changes follow the configured healthy and unhealthy thresholds.</p>}
           {kind === "origin_group" && <p className="gateway-field-help">Use one HTTP(S) URL per line, followed by optional weight (1–100) and priority (1–5; 1 is highest).</p>}
           {kind === "edge_rule_set" && <p className="gateway-field-help">Actions use fixed, validated fields only; scripts and arbitrary header commands are not supported.</p>}
           {kind === "traffic_endpoint" && <p className="gateway-field-help">Geographic profiles require a location; subnet profiles require at least one source CIDR. Other routing methods ignore those optional selectors.</p>}
-          {kind === "nsg_rule" && <p className="gateway-field-help">Address selectors accept * or one IP/CIDR. Port selectors accept *, one port, or an inclusive range. Priorities must be unique within the selected NSG.</p>}
+          {kind === "nsg_rule" && <p className="gateway-field-help">Use an IP without a mask for IP, an IP/CIDR for CIDR, * for Any, a service tag for Service, or a container name/address for Container. Port selectors accept *, one port, or an inclusive range. Priorities must be unique within the selected NSG. Enabled is saved as configuration only; it does not apply a live firewall rule.</p>}
           {kind === "ssl_setting" && <div className="form-note"><AlertTriangle size={15} /><span>Enter a secret-store reference only. Do not paste or upload private keys in this form.</span></div>}
           {kind === "edge_tls" && <div className="form-note"><AlertTriangle size={15} /><span>Enter a secret-store reference only. Do not paste or upload private keys in this form.</span></div>}
           {kind === "waf_policy" && <div className="form-note"><AlertTriangle size={15} /><span>The local OWASP CRS runtime enforces its bundled rules. This saved policy does not alter runtime settings yet. Microsoft-specific ThreatIntel web-shell rules are not part of OWASP CRS.</span></div>}

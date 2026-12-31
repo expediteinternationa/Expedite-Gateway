@@ -10,6 +10,7 @@ import jwt, { type JwtPayload } from "jsonwebtoken";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool } from "./db.js";
+import { getBackendHealthSnapshot, refreshBackendHealth } from "./backendHealth.js";
 import {
   compileLocalLogQuery,
   emptyMonitoringSummary,
@@ -176,7 +177,8 @@ const gatewayNameSchema = z.string().trim().min(1).max(100)
 const gatewayHostSchema = z.string().trim().max(253).refine((value) =>
   isIP(value) !== 0 || /^(?=.{1,253}$)([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/.test(value),
 "Enter an IP address or DNS hostname");
-const nsgAddressPrefixSchema = z.string().trim().min(1).max(64).refine((value) => {
+const nsgAddressValueSchema = z.string().trim().min(1).max(64);
+const nsgAddressPrefixSchema = nsgAddressValueSchema.refine((value) => {
   if (value === "*") return true;
   const [address, prefixText, ...extras] = value.split("/");
   const ipVersion = isIP(address);
@@ -199,9 +201,10 @@ const portNumberSchema = z.coerce.number().int().min(1).max(65535);
 const gatewayConfigSchemas: Record<GatewayConfigKind, z.ZodTypeAny> = {
   backend_pool: z.object({
     targets: z.array(z.object({
+      name: gatewayNameSchema.optional(),
       host: gatewayHostSchema,
       port: portNumberSchema,
-      protocol: networkProtocolSchema,
+      protocol: z.enum(["http", "https", "tcp"]),
       weight: z.coerce.number().int().min(1).max(100).default(1),
     })).min(1).max(32),
   }),
@@ -214,12 +217,13 @@ const gatewayConfigSchemas: Record<GatewayConfigKind, z.ZodTypeAny> = {
   }),
   health_probe: z.object({
     backendPoolName: gatewayNameSchema,
-    protocol: networkProtocolSchema,
+    protocol: z.enum(["http", "https", "tcp"]),
     path: z.string().regex(/^\/[a-zA-Z0-9._~/*?=&%-]*$/).refine((path) => !path.includes(".."), "Path traversal is not allowed"),
     intervalSeconds: z.coerce.number().int().min(5).max(300),
     timeoutSeconds: z.coerce.number().int().min(1).max(120),
     unhealthyThreshold: z.coerce.number().int().min(1).max(10),
-    expectedStatusCode: z.coerce.number().int().min(200).max(599),
+    healthyThreshold: z.coerce.number().int().min(1).max(10).default(2),
+    expectedStatusCode: z.coerce.number().int().min(200).max(599).default(200),
   }),
   listener: z.object({
     host: z.union([z.literal("*"), gatewayHostSchema]),
@@ -376,12 +380,43 @@ const gatewayConfigSchemas: Record<GatewayConfigKind, z.ZodTypeAny> = {
     direction: z.enum(["inbound", "outbound"]),
     priority: z.coerce.number().int().min(100).max(4096),
     protocol: z.enum(["tcp", "udp", "any"]),
-    sourceAddressPrefix: nsgAddressPrefixSchema,
+    sourceType: z.enum(["ip", "cidr", "any", "service"]),
+    sourceAddressPrefix: nsgAddressValueSchema,
     sourcePortRange: nsgPortRangeSchema,
-    destinationAddressPrefix: nsgAddressPrefixSchema,
+    destinationType: z.enum(["ip", "cidr", "any", "container"]),
+    destinationAddressPrefix: nsgAddressValueSchema,
     destinationPortRange: nsgPortRangeSchema,
     action: z.enum(["allow", "deny"]),
     description: z.string().trim().max(140).optional(),
+    enabled: z.boolean(),
+  }).superRefine((rule, context) => {
+    const validateSelector = (
+      type: "ip" | "cidr" | "any" | "service" | "container",
+      value: string,
+      path: "sourceAddressPrefix" | "destinationAddressPrefix",
+    ) => {
+      const valid = type === "any"
+        ? value === "*"
+        : type === "ip"
+          ? isIP(value) !== 0
+          : type === "cidr"
+            ? value.includes("/") && nsgAddressPrefixSchema.safeParse(value).success
+            : /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value);
+      if (!valid) {
+        const message = type === "any"
+          ? "Use * when the selector type is Any"
+          : type === "ip"
+            ? "Enter a single IPv4 or IPv6 address without a CIDR mask"
+            : type === "cidr"
+              ? "Enter a valid IPv4 or IPv6 CIDR range"
+              : type === "service"
+                ? "Enter a service tag using letters, numbers, dots, underscores, or hyphens"
+                : "Enter a container name or address using letters, numbers, dots, underscores, or hyphens";
+        context.addIssue({ code: "custom", path: [path], message });
+      }
+    };
+    validateSelector(rule.sourceType, rule.sourceAddressPrefix, "sourceAddressPrefix");
+    validateSelector(rule.destinationType, rule.destinationAddressPrefix, "destinationAddressPrefix");
   }),
 };
 
@@ -596,6 +631,14 @@ app.get("/api/gateway-configs", requireAuth, async (req, res, next) => {
       ? await pool.query("SELECT id, kind, name, config, created_at FROM gateway_configs WHERE kind = $1 ORDER BY created_at DESC", [kind.data])
       : await pool.query("SELECT id, kind, name, config, created_at FROM gateway_configs ORDER BY kind, created_at DESC");
     res.json({ configs: result.rows });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/backend-health", requireAuth, async (_req, res, next) => {
+  try {
+    res.json(await getBackendHealthSnapshot());
   } catch (error) {
     next(error);
   }
@@ -1153,7 +1196,18 @@ const server = app.listen(port, "0.0.0.0", () => {
   console.log(`Expedite Gateway API listening on port ${port}`);
 });
 
+const backendHealthTimer = setInterval(() => {
+  void refreshBackendHealth().catch((error: unknown) => {
+    console.error("Backend health checks failed", error);
+  });
+}, 5_000);
+backendHealthTimer.unref();
+void refreshBackendHealth().catch((error: unknown) => {
+  console.error("Initial backend health checks failed", error);
+});
+
 function shutdown() {
+  clearInterval(backendHealthTimer);
   server.close(() => {
     void pool.end().then(() => process.exit(0));
   });

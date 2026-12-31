@@ -290,6 +290,38 @@ h1{font-family:Manrope,sans-serif;color:#192f3e;font-weight:700;font-size:27px;l
 .gateway-tab:hover{background:#f5f9fa;color:#314957}
 .gateway-tab.active{background:#eaf7f4;color:#0e8579}
 .gateway-panel{min-width:0;padding:0 16px}
+.backend-health-panel{padding:0 16px}
+.backend-health-heading{min-height:77px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #edf1f3}
+.backend-health-heading h2{color:#263b49;font-size:13px}
+.backend-health-heading p{margin-top:5px;color:#8996a0;font-size:9px}
+.backend-health-live{display:flex;align-items:center;gap:6px;color:#198264;font-size:8px;white-space:nowrap}
+.backend-health-live i{width:6px;height:6px;border-radius:50%;background:#24a87c;box-shadow:0 0 0 3px #e5f6ef}
+.backend-health-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:14px 0}
+.backend-health-metric{display:flex;align-items:center;gap:10px;padding:13px;border:1px solid #edf1f3;border-radius:8px;background:#fff}
+.backend-health-metric>div{display:flex;flex-direction:column;gap:3px}
+.backend-health-metric>div strong{font-size:18px;color:#344a57}
+.backend-health-metric>div span{font-size:9px;color:#82909a}
+.backend-health-heart{display:inline-grid;place-items:center;width:28px;height:28px;flex:none;font-size:24px;line-height:1}
+.backend-health-heart.healthy{color:#198b6b;animation:backend-heart-pulse 1.25s ease-in-out infinite}
+.backend-health-heart.unhealthy{color:#d04e4e;animation:backend-heart-alert .75s ease-in-out infinite}
+.backend-health-heart.unknown{color:#9aa5ad}
+.backend-health-list{display:flex;flex-direction:column}
+.backend-health-row{min-height:64px;display:flex;align-items:center;gap:12px;border-bottom:1px solid #f0f3f4}
+.backend-health-target{min-width:0;flex:1;display:flex;flex-direction:column;gap:4px}
+.backend-health-target strong{font-size:10px;color:#374d5a}
+.backend-health-target span,.backend-health-result>span:last-child{font-size:8px;color:#8996a0;overflow-wrap:anywhere}
+.backend-health-result{min-width:108px;display:flex;flex-direction:column;gap:4px}
+.backend-health-status{font-size:9px;font-weight:700;text-transform:capitalize}
+.backend-health-status.healthy{color:#198264}
+.backend-health-status.unhealthy{color:#b14343}
+.backend-health-status.unknown{color:#82909a}
+.backend-health-probe{min-width:76px;text-align:right;color:#82909a;font-size:8px}
+.backend-health-footer{min-height:43px;display:flex;align-items:center;justify-content:space-between;gap:10px;color:#8996a0;font-size:8px}
+.backend-health-footer strong{color:#526774;font-weight:600}
+@keyframes backend-heart-pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.13)}}
+@keyframes backend-heart-alert{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.1);opacity:.72}}
+@media(prefers-reduced-motion:reduce){.backend-health-heart{animation:none!important}}
+@media(max-width:620px){.backend-health-heading{align-items:flex-start;flex-direction:column;padding:13px 0}.backend-health-metrics{gap:6px}.backend-health-metric{gap:5px;padding:8px}.backend-health-metric>div strong{font-size:15px}.backend-health-row{align-items:flex-start;gap:7px;padding:10px 0;flex-wrap:wrap}.backend-health-target{min-width:calc(100% - 40px)}.backend-health-result{margin-left:35px}.backend-health-probe{margin-left:auto}.backend-health-footer{align-items:flex-start;flex-direction:column;padding:9px 0}}
 .gateway-toolbar{min-height:77px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #edf1f3}
 .gateway-title{display:flex;align-items:center;gap:10px;min-width:0}
 .gateway-heading-icon{width:32px;height:32px;border-radius:8px;background:#e8f6f2;color:#138c7c;display:grid;place-items:center;flex:none}
