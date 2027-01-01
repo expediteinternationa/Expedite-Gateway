@@ -1247,6 +1247,38 @@ app.get("/internal/nsg-policies", async (req, res, next) => {
   }
 });
 
+app.get("/internal/load-balancers", async (req, res, next) => {
+  if (!isAuthorizedNsgEnforcerRequest(req)) {
+    res.status(404).json({ error: "Not found" });
+    return;
+  }
+  try {
+    const result = await pool.query(
+      `SELECT load_balancer.id, load_balancer.name, load_balancer.config->>'algorithm' AS algorithm,
+              CASE WHEN load_balancer.config ? 'targets' THEN load_balancer.config->'targets'
+                   ELSE COALESCE(backend_pool.config->'targets', '[]'::jsonb)
+              END AS targets
+       FROM gateway_configs AS load_balancer
+       LEFT JOIN gateway_configs AS backend_pool
+         ON backend_pool.kind = 'backend_pool'
+        AND lower(backend_pool.name) = lower(load_balancer.config->>'backendPoolName')
+       WHERE load_balancer.kind = 'load_balancer'`,
+    );
+    const loadBalancers = result.rows.map((row: {
+      id: string;
+      name: string;
+      algorithm: string;
+      targets: { host: string; port: number; protocol: string; weight: number; basePath?: string }[];
+    }) => ({
+      ...row,
+      targets: row.targets.filter((target) => target.protocol === "http" || target.protocol === "https"),
+    }));
+    res.json({ loadBalancers });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.get(
   "/api/network-security-groups/:id/deployments",
   requireAuth,
