@@ -13,15 +13,27 @@ export type MonitoringEvent = {
   destinationPort: number | null;
   protocol: string | null;
   requestUri: string | null;
+  requestMethod: string | null;
   statusCode: number | null;
   message: string | null;
+  ruleDescription: string | null;
+  matchedPattern: string | null;
+  userAgent: string | null;
   resourceName: string | null;
+  ruleId: string | null;
+  attackCategory: string | null;
+  severity: number | null;
+  engineVersion: string | null;
+  crsVersion: string | null;
+  transactionId: string | null;
 };
 
 export type MonitoringSummary = {
   total: number;
   blocked: number;
+  allowed: number;
   errors: number;
+  uniqueSourceIps: number;
   components: Record<MonitoringComponent, number>;
 };
 
@@ -44,7 +56,9 @@ function invalidQuery(message: string): never {
 const emptySummary = (): MonitoringSummary => ({
   total: 0,
   blocked: 0,
+  allowed: 0,
   errors: 0,
+  uniqueSourceIps: 0,
   components: { application_gateway: 0, nsg: 0, waf: 0, front_door: 0 },
 });
 

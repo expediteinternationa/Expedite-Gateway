@@ -17,14 +17,26 @@ type MonitoringEvent = {
   destinationPort: number | null;
   protocol: string | null;
   requestUri: string | null;
+  requestMethod: string | null;
   statusCode: number | null;
   message: string | null;
+  ruleDescription: string | null;
+  matchedPattern: string | null;
+  userAgent: string | null;
   resourceName: string | null;
+  ruleId: string | null;
+  attackCategory: string | null;
+  severity: number | null;
+  engineVersion: string | null;
+  crsVersion: string | null;
+  transactionId: string | null;
 };
 type MonitoringSummary = {
   total: number;
   blocked: number;
+  allowed: number;
   errors: number;
+  uniqueSourceIps: number;
   components: Record<MonitoringComponent, number>;
 };
 type LogSourceStatus = { status: "configured" | "not_configured"; message: string };
@@ -51,7 +63,9 @@ const defaultKql = `GatewayLogs
 const emptySummary: MonitoringSummary = {
   total: 0,
   blocked: 0,
+  allowed: 0,
   errors: 0,
+  uniqueSourceIps: 0,
   components: { application_gateway: 0, nsg: 0, waf: 0, front_door: 0 },
 };
 
@@ -77,6 +91,10 @@ export function MonitoringWorkspace({
   const [queryLoading, setQueryLoading] = useState(false);
   const [queryError, setQueryError] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResult | null>(null);
+  const [selectedEvent, setSelectedEvent] = useState<MonitoringEvent | null>(null);
+  const [relatedEvents, setRelatedEvents] = useState<MonitoringEvent[]>([]);
+  const [relatedLoading, setRelatedLoading] = useState(false);
+  const [relatedError, setRelatedError] = useState("");
 
   const loadEvents = useCallback(async () => {
     if (!user) return;
@@ -105,12 +123,51 @@ export function MonitoringWorkspace({
     return () => window.clearInterval(interval);
   }, [loadEvents]);
 
+  const selectedEventId = selectedEvent?.id;
+  const selectedEventIp = selectedEvent?.sourceIp;
+  const selectedEventComponent = selectedEvent?.component;
+  useEffect(() => {
+    let cancelled = false;
+    if (!user || !selectedEventId || !selectedEventIp || selectedEventComponent !== "waf") {
+      setRelatedEvents([]);
+      setRelatedError("");
+      return () => { cancelled = true; };
+    }
+
+    setRelatedLoading(true);
+    setRelatedError("");
+    const params = new URLSearchParams({
+      minutes: String(minutes),
+      component: "waf",
+      source: "all",
+      sourceIp: selectedEventIp,
+    });
+    void apiRequest<MonitoringResponse>(`/api/monitoring/events?${params.toString()}`)
+      .then((result) => {
+        if (!cancelled) setRelatedEvents(result.events.filter((event) => event.id !== selectedEventId));
+      })
+      .catch((cause) => {
+        if (cancelled) return;
+        if (cause instanceof ApiError && cause.status === 401) {
+          onSessionExpired();
+        } else {
+          setRelatedError(cause instanceof Error ? cause.message : "Could not load related events.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRelatedLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [minutes, onSessionExpired, selectedEventComponent, selectedEventId, selectedEventIp, user]);
+
   const visibleEvents = useMemo(() => {
     const needle = search.trim().toLowerCase();
     if (!needle) return data?.events ?? [];
     return (data?.events ?? []).filter((event) =>
       [event.source, componentLabels[event.component], event.action, event.sourceIp, event.destinationIp,
-        event.destinationPort, event.protocol, event.requestUri, event.statusCode, event.message, event.resourceName]
+        event.destinationPort, event.protocol, event.requestUri, event.requestMethod, event.statusCode,
+        event.message, event.resourceName, event.ruleId, event.attackCategory, event.severity,
+        event.engineVersion, event.crsVersion, event.transactionId]
         .some((value) => String(value ?? "").toLowerCase().includes(needle)),
     );
   }, [data?.events, search]);
@@ -118,6 +175,7 @@ export function MonitoringWorkspace({
   const summary = data?.summary ?? emptySummary;
   const ingestionReady = data?.sources.selfHosted.status === "configured";
   const canRunKql = hasModulePermission(user, "monitoring", "operate");
+  const showingWaf = component === "waf";
 
   const runQuery = async () => {
     setQueryLoading(true);
@@ -195,10 +253,10 @@ export function MonitoringWorkspace({
 
           {error && <div role="alert" className="policy-error">{error}</div>}
           <div className="metric-grid monitoring-metrics">
-            <article className="metric-card"><div className="monitoring-card-icon teal"><Activity size={17} /></div><div className="metric-title">Traffic events</div><div className="metric-value">{summary.total.toLocaleString()}</div><div className="metric-bottom"><span>Selected time range</span></div></article>
-            <article className="metric-card"><div className="monitoring-card-icon orange"><ShieldAlert size={17} /></div><div className="metric-title">Blocked / denied</div><div className="metric-value">{summary.blocked.toLocaleString()}</div><div className="metric-bottom"><span>From returned log sources</span></div></article>
-            <article className="metric-card"><div className="monitoring-card-icon blue"><ShieldCheck size={17} /></div><div className="metric-title">HTTP errors</div><div className="metric-value">{summary.errors.toLocaleString()}</div><div className="metric-bottom"><span>Response status 400+</span></div></article>
-            <article className="metric-card"><div className="monitoring-card-icon purple"><Database size={17} /></div><div className="metric-title">Events shown</div><div className="metric-value">{visibleEvents.length.toLocaleString()}</div><div className="metric-bottom"><span>Maximum 200 recent events</span></div></article>
+            <article className="metric-card"><div className="monitoring-card-icon teal"><Activity size={17} /></div><div className="metric-title">{showingWaf ? "WAF requests" : "Traffic events"}</div><div className="metric-value">{summary.total.toLocaleString()}</div><div className="metric-bottom"><span>Selected time range</span></div></article>
+            <article className="metric-card"><div className="monitoring-card-icon orange"><ShieldAlert size={17} /></div><div className="metric-title">{showingWaf ? "Blocked requests" : "Blocked / denied"}</div><div className="metric-value">{summary.blocked.toLocaleString()}</div><div className="metric-bottom"><span>From returned log sources</span></div></article>
+            <article className="metric-card"><div className="monitoring-card-icon blue"><ShieldCheck size={17} /></div><div className="metric-title">{showingWaf ? "Allowed requests" : "HTTP errors"}</div><div className="metric-value">{(showingWaf ? summary.allowed : summary.errors).toLocaleString()}</div><div className="metric-bottom"><span>{showingWaf ? "Includes non-blocking detections" : "Response status 400+"}</span></div></article>
+            <article className="metric-card"><div className="monitoring-card-icon purple"><Database size={17} /></div><div className="metric-title">{showingWaf ? "Unique source IPs" : "Events shown"}</div><div className="metric-value">{(showingWaf ? summary.uniqueSourceIps : visibleEvents.length).toLocaleString()}</div><div className="metric-bottom"><span>{showingWaf ? "Selected time range" : "Maximum 200 recent events"}</span></div></article>
           </div>
 
           <div className="panel monitoring-component-panel">
@@ -223,16 +281,30 @@ export function MonitoringWorkspace({
             </div>
             <div className="table-scroll">
               <table className="monitoring-table">
-                <thead><tr><th>TIME</th><th>COMPONENT</th><th>SOURCE</th><th>ACTION</th><th>CLIENT / DESTINATION</th><th>DETAILS</th></tr></thead>
+                <thead><tr><th>TIME</th>{showingWaf
+                  ? <><th>CLIENT IP</th><th>ATTACK</th><th>RULE / SEVERITY</th><th>RESULT</th></>
+                  : <><th>COMPONENT</th><th>SOURCE</th><th>ACTION</th><th>CLIENT / DESTINATION</th></>}
+                  <th>DETAILS</th></tr></thead>
                 <tbody>
                   {visibleEvents.map((event) => (
                     <tr key={event.id}>
                       <td>{new Date(event.timestamp).toLocaleString()}</td>
-                      <td>{componentLabels[event.component]}</td>
-                      <td>{event.source}</td>
-                      <td><span className={`monitoring-action ${isBlocked(event.action) ? "blocked" : ""}`}>{event.action}</span></td>
-                      <td>{event.sourceIp ?? "—"}{event.destinationIp ? ` → ${event.destinationIp}` : ""}{event.destinationPort ? `:${event.destinationPort}` : ""}</td>
-                      <td>{[event.requestUri, event.statusCode, event.protocol, event.message, event.resourceName].filter(Boolean).join(" · ") || event.eventType}</td>
+                      {showingWaf ? (
+                        <>
+                          <td>{event.sourceIp ?? "—"}</td>
+                          <td>{event.message ?? event.attackCategory ?? "WAF event"}{event.attackCategory ? ` · ${event.attackCategory}` : ""}</td>
+                          <td>{event.ruleId ? `CRS ${event.ruleId}` : "—"}{event.severity !== null ? ` · severity ${event.severity}` : ""}</td>
+                          <td><span className={`monitoring-action ${isBlocked(event.action) ? "blocked" : ""}`}>{event.action}</span>{event.statusCode ? ` · HTTP ${event.statusCode}` : ""}</td>
+                        </>
+                      ) : (
+                        <>
+                          <td>{componentLabels[event.component]}</td>
+                          <td>{event.source}</td>
+                          <td><span className={`monitoring-action ${isBlocked(event.action) ? "blocked" : ""}`}>{event.action}</span></td>
+                          <td>{event.sourceIp ?? "—"}{event.destinationIp ? ` → ${event.destinationIp}` : ""}{event.destinationPort ? `:${event.destinationPort}` : ""}</td>
+                        </>
+                      )}
+                      <td><button className="monitoring-detail-button" onClick={() => setSelectedEvent(event)}>View details</button></td>
                     </tr>
                   ))}
                   {visibleEvents.length === 0 && <tr><td className="monitoring-empty" colSpan={6}>{loading ? "Loading monitoring events…" : error ? "Events could not be loaded." : search ? "No logs match this search." : "No local events found for these filters. Configure a self-hosted log shipper to start collecting traffic."}</td></tr>}
@@ -264,10 +336,54 @@ export function MonitoringWorkspace({
               </table>
             </div>}
           </div>}
+          {selectedEvent && <div className="monitoring-detail-backdrop" onClick={() => setSelectedEvent(null)}>
+            <section className="monitoring-detail-dialog" role="dialog" aria-modal="true" aria-labelledby="monitoring-detail-title" onClick={(event) => event.stopPropagation()}>
+              <header><div><h2 id="monitoring-detail-title">WAF event details</h2><p>{selectedEvent.ruleDescription ?? selectedEvent.message ?? "Normalized security event"}</p></div><button className="button button-secondary" onClick={() => setSelectedEvent(null)}>Close</button></header>
+              <dl className="monitoring-detail-grid">
+                <Detail label="Action" value={selectedEvent.action} />
+                <Detail label="Client IP" value={selectedEvent.sourceIp} />
+                <Detail label="HTTP method" value={selectedEvent.requestMethod} />
+                <Detail label="Request URI" value={selectedEvent.requestUri} />
+                <Detail label="Matched attack pattern" value={selectedEvent.matchedPattern} />
+                <Detail label="OWASP rule description" value={selectedEvent.ruleDescription} />
+                <Detail label="HTTP status" value={selectedEvent.statusCode} />
+                <Detail label="Rule ID" value={selectedEvent.ruleId} />
+                <Detail label="Attack category" value={selectedEvent.attackCategory} />
+                <Detail label="Severity" value={selectedEvent.severity} />
+                <Detail label="Engine" value={selectedEvent.engineVersion} />
+                <Detail label="CRS version" value={selectedEvent.crsVersion} />
+                <Detail label="User agent" value={selectedEvent.userAgent} />
+                <Detail label="Hostname" value={selectedEvent.resourceName} />
+                <Detail label="Destination" value={[selectedEvent.destinationIp, selectedEvent.destinationPort].filter(Boolean).join(":") || null} />
+                <Detail label="Unique ID" value={selectedEvent.transactionId} />
+                <Detail label="Time" value={new Date(selectedEvent.timestamp).toLocaleString()} />
+              </dl>
+              <div className="monitoring-related-events">
+                <h3>Related WAF events from this IP</h3>
+                {relatedLoading ? <p>Loading related events…</p>
+                  : relatedError ? <p role="alert">{relatedError}</p>
+                    : relatedEvents.length === 0 ? <p>No other recent WAF events from this IP in the selected time range.</p>
+                      : <ul>{relatedEvents.map((event) => <li key={event.id}>
+                        <span>{new Date(event.timestamp).toLocaleString()} · {event.action} · {event.ruleId ? `CRS ${event.ruleId}` : event.attackCategory ?? "WAF event"} · {event.requestUri ?? "—"}</span>
+                        <button className="monitoring-detail-button" onClick={() => setSelectedEvent(event)}>Open</button>
+                      </li>)}</ul>}
+                <small>Showing up to 200 recent WAF events for this IP and time range.</small>
+              </div>
+              <div className="monitoring-event-json">
+                <h3>Normalized event JSON</h3>
+                <pre>{JSON.stringify(selectedEvent, null, 2)}</pre>
+              </div>
+              <p className="monitoring-detail-privacy">This event is normalized and redacted. Raw headers, cookies, request/response bodies, and query values are not displayed.</p>
+            </section>
+          </div>}
         </>
       )}
     </section>
   );
+}
+
+function Detail({ label, value }: { label: string; value: string | number | null }) {
+  return <div><dt>{label}</dt><dd>{value ?? "—"}</dd></div>;
 }
 
 function SourceCard({ title, icon: Icon, status }: { title: string; icon: typeof Database; status?: LogSourceStatus }) {

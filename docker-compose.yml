@@ -19,6 +19,7 @@ services:
       - ./database/migrations/010-load-balancer-rules.sql:/docker-entrypoint-initdb.d/010-load-balancer-rules.sql:ro
       - ./database/migrations/011-api-management.sql:/docker-entrypoint-initdb.d/011-api-management.sql:ro
       - ./database/migrations/012-nsg-deployments.sql:/docker-entrypoint-initdb.d/012-nsg-deployments.sql:ro
+      - ./database/migrations/013-waf-event-details.sql:/docker-entrypoint-initdb.d/013-waf-event-details.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gateway -d expedite_gateway"]
       interval: 10s
@@ -36,10 +37,11 @@ services:
       - ./database/migrations/010-load-balancer-rules.sql:/migrations/010-load-balancer-rules.sql:ro
       - ./database/migrations/011-api-management.sql:/migrations/011-api-management.sql:ro
       - ./database/migrations/012-nsg-deployments.sql:/migrations/012-nsg-deployments.sql:ro
+      - ./database/migrations/013-waf-event-details.sql:/migrations/013-waf-event-details.sql:ro
     depends_on:
       database:
         condition: service_healthy
-    command: ["sh", "-c", "psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/008-user-management.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/009-url-filter-rules.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/010-load-balancer-rules.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/011-api-management.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/012-nsg-deployments.sql"]
+    command: ["sh", "-c", "psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/008-user-management.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/009-url-filter-rules.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/010-load-balancer-rules.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/011-api-management.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/012-nsg-deployments.sql && psql \"$${DATABASE_URL}\" -v ON_ERROR_STOP=1 -f /migrations/013-waf-event-details.sql"]
     restart: "no"
 
   backend:
@@ -154,9 +156,12 @@ services:
       PORT: 8080
       MODSEC_RULE_ENGINE: "On"
       ALLOWED_METHODS: "GET HEAD POST OPTIONS PUT DELETE"
-      MODSEC_AUDIT_ENGINE: "RelevantOnly"
-      MODSEC_AUDIT_LOG: /dev/stdout
+      MODSEC_AUDIT_ENGINE: "On"
+      MODSEC_AUDIT_LOG_TYPE: "Concurrent"
+      MODSEC_AUDIT_LOG: /dev/null
       MODSEC_AUDIT_LOG_FORMAT: "JSON"
+      MODSEC_AUDIT_LOG_PARTS: "ABHZ"
+      MODSEC_AUDIT_STORAGE_DIR: /var/log/modsecurity/audit
       SERVER_TOKENS: "off"
       NGINX_ALWAYS_TLS_REDIRECT: "off"
       SSL_PORT: "8443"
@@ -168,6 +173,7 @@ services:
       - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_HTTPS_PORT:-443}:8443"
     volumes:
       - gateway-certs:/etc/nginx/conf
+      - gateway-waf-audit:/var/log/modsecurity/audit
       - ./docker/waf-cert-watch.sh:/opt/expedite/waf-cert-watch.sh:ro
     command: ["/bin/sh", "/opt/expedite/waf-cert-watch.sh"]
     depends_on:
@@ -178,9 +184,29 @@ services:
       - gateway-edge
     restart: unless-stopped
 
+  waf-log-shipper:
+    build:
+      context: ./backend
+    command: ["node", "dist/src/wafLogShipper.js"]
+    environment:
+      LOG_INGEST_TOKEN: ${LOG_INGEST_TOKEN:-}
+      LOG_INGEST_URL: http://backend:3001/api/monitoring/ingest
+      WAF_AUDIT_STORAGE_DIR: /waf-audit
+      GATEWAY_HTTP_PORT: ${GATEWAY_HTTP_PORT:-80}
+      GATEWAY_HTTPS_PORT: ${GATEWAY_HTTPS_PORT:-443}
+    volumes:
+      - gateway-waf-audit:/waf-audit
+    depends_on:
+      backend:
+        condition: service_healthy
+      waf-gateway:
+        condition: service_started
+    restart: unless-stopped
+
 volumes:
   gateway-data:
   gateway-certs:
+  gateway-waf-audit:
 
 networks:
   default: {}

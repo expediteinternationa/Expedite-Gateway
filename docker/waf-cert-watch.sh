@@ -4,8 +4,12 @@ set -eu
 certificate_file=${SSL_CERT_FILE:-/etc/nginx/conf/server.crt}
 private_key_file=${SSL_CERT_KEY_FILE:-/etc/nginx/conf/server.key}
 status_file=${WAF_CERT_RELOAD_STATUS_FILE:-/etc/nginx/conf/.runtime/reloaded.sha256}
+audit_directory=${MODSEC_AUDIT_STORAGE_DIR:-/var/log/modsecurity/audit}
 
 mkdir -p "$(dirname "$status_file")"
+mkdir -p "$audit_directory"
+chown nginx:nginx "$audit_directory"
+chmod 750 "$audit_directory"
 
 fingerprint() {
   certificate_hash=$(sha256sum "$certificate_file" | cut -d ' ' -f 1)

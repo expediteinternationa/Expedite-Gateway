@@ -283,20 +283,50 @@ const monitoringEventSchema = z.object({
   destinationPort: z.coerce.number().int().min(1).max(65535).optional(),
   protocol: z.enum(["tcp", "udp", "http", "https", "unknown"]).optional(),
   requestUri: z.string().max(2048).transform((value) => redactRequestUri(value)).optional(),
+  requestMethod: z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Z-]{1,16}$/).optional(),
   statusCode: z.coerce.number().int().min(100).max(599).optional(),
   message: z.string().max(512).transform((value) => value
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\b(password|secret|token|api[_-]?key)\b\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
     .replace(/(bearer\s+)[a-zA-Z0-9._~+/-]+=*/gi, "$1[REDACTED]"))
     .optional(),
+  ruleDescription: z.string().max(512).transform((value) => value
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\b(password|secret|token|cookie|set-cookie|authorization|api[_-]?key)\b\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]"))
+    .optional(),
+  matchedPattern: z.enum([
+    "Rule match in REQUEST_URI (matched value redacted)",
+    "Rule match in REQUEST_HEADERS (matched value redacted)",
+    "Rule match in REQUEST_BODY (matched value redacted)",
+    "Rule match in REQUEST_COOKIES (matched value redacted)",
+    "Rule match in ARGS (matched value redacted)",
+    "Rule match in XML (matched value redacted)",
+    "Rule match in FILES (matched value redacted)",
+    "Rule match in MULTIPART_PART_HEADERS (matched value redacted)",
+    "Rule matched request data (matched value redacted)",
+  ]).optional(),
+  userAgent: z.string().max(512).transform((value) => value
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\b(password|secret|token|cookie|set-cookie|authorization|api[_-]?key)\b\s*[:=]\s*([^\s,;]+)/gi, "$1=[REDACTED]")
+    .replace(/(bearer\s+)[a-zA-Z0-9._~+/-]+=*/gi, "$1[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[REDACTED]"))
+    .optional(),
   resourceName: z.string().max(256).optional(),
   timestamp: z.string().datetime({ offset: true }).optional(),
+  ruleId: z.string().regex(/^\d{1,20}$/).optional(),
+  attackCategory: z.enum(["General", "Injection", "LFI", "Node.js", "PHP", "RCE", "RFI", "SQLi", "XSS", "Method enforcement", "Protocol attack", "Protocol enforcement"]).optional(),
+  severity: z.coerce.number().int().min(0).max(7).optional(),
+  engineVersion: z.string().regex(/^ModSecurity v[0-9][A-Za-z0-9.+-]{0,31}$/).optional(),
+  crsVersion: z.string().regex(/^[0-9][A-Za-z0-9.+-]{0,31}$/).optional(),
+  transactionId: z.string().regex(/^[A-Za-z0-9._-]{1,128}$/).optional(),
 });
 const monitoringBatchSchema = z.array(monitoringEventSchema).min(1).max(100);
 const monitoringQuerySchema = z.object({
   minutes: z.coerce.number().int().min(5).max(10080).default(60),
   component: monitoringComponentSchema.optional(),
   source: z.enum(["all", "nginx", "haproxy", "bunkerweb", "other"]).default("all"),
+  sourceIp: z.string().max(45).refine((value) => isIP(value) !== 0, "Enter a valid source IP").optional(),
 });
 const localLogQuerySchema = z.object({
   query: z.string().trim().min(1).max(4000),
@@ -2747,7 +2777,7 @@ app.get("/api/monitoring/events", requireAuth, requireModulePermission("monitori
     return;
   }
 
-  const { minutes, component, source } = parsed.data;
+  const { minutes, component, source, sourceIp } = parsed.data;
   const localEvents: MonitoringEvent[] = [];
   const summary = emptyMonitoringSummary();
   const clauses = ["occurred_at >= now() - ($1::int * interval '1 minute')"];
@@ -2760,14 +2790,20 @@ app.get("/api/monitoring/events", requireAuth, requireModulePermission("monitori
     parameters.push(source);
     clauses.push(`source = $${parameters.length}`);
   }
+  if (sourceIp) {
+    parameters.push(sourceIp);
+    clauses.push(`source_ip = $${parameters.length}::inet`);
+  }
   const whereClause = clauses.join(" AND ");
 
   try {
-    const [eventsResult, summaryResult] = await Promise.all([
+    const [eventsResult, summaryResult, totalsResult] = await Promise.all([
       pool.query(
         `SELECT id, source, component, event_type, action, host(source_ip) AS source_ip,
                 host(destination_ip) AS destination_ip, destination_port, protocol, request_uri,
-                status_code, message, resource_name, occurred_at
+                request_method, status_code, message, rule_description, matched_pattern, user_agent,
+                resource_name, rule_id, attack_category, severity, engine_version, crs_version,
+                transaction_id, occurred_at
          FROM monitoring_events WHERE ${whereClause}
          ORDER BY occurred_at DESC LIMIT 200`,
         parameters,
@@ -2777,6 +2813,15 @@ app.get("/api/monitoring/events", requireAuth, requireModulePermission("monitori
                 count(*) FILTER (WHERE action IN ('blocked', 'denied') OR action ILIKE '%block%' OR action ILIKE '%deny%')::int AS blocked,
                 count(*) FILTER (WHERE status_code >= 400)::int AS errors
          FROM monitoring_events WHERE ${whereClause} GROUP BY component`,
+        parameters,
+      ),
+      pool.query(
+        `SELECT count(*)::int AS total,
+                count(*) FILTER (WHERE action IN ('blocked', 'denied') OR action ILIKE '%block%' OR action ILIKE '%deny%')::int AS blocked,
+                count(*) FILTER (WHERE action IN ('allowed', 'detected'))::int AS allowed,
+                count(*) FILTER (WHERE status_code >= 400)::int AS errors,
+                count(DISTINCT source_ip)::int AS unique_source_ips
+         FROM monitoring_events WHERE ${whereClause}`,
         parameters,
       ),
     ]);
@@ -2794,17 +2839,36 @@ app.get("/api/monitoring/events", requireAuth, requireModulePermission("monitori
         destinationPort: row.destination_port === null ? null : Number(row.destination_port),
         protocol: row.protocol ? String(row.protocol) : null,
         requestUri: row.request_uri ? String(row.request_uri) : null,
+        requestMethod: row.request_method ? String(row.request_method) : null,
         statusCode: row.status_code === null ? null : Number(row.status_code),
         message: row.message ? String(row.message) : null,
+        ruleDescription: row.rule_description ? String(row.rule_description) : null,
+        matchedPattern: row.matched_pattern ? String(row.matched_pattern) : null,
+        userAgent: row.user_agent ? String(row.user_agent) : null,
         resourceName: row.resource_name ? String(row.resource_name) : null,
+        ruleId: row.rule_id ? String(row.rule_id) : null,
+        attackCategory: row.attack_category ? String(row.attack_category) : null,
+        severity: row.severity === null ? null : Number(row.severity),
+        engineVersion: row.engine_version ? String(row.engine_version) : null,
+        crsVersion: row.crs_version ? String(row.crs_version) : null,
+        transactionId: row.transaction_id ? String(row.transaction_id) : null,
       });
     }
-    for (const row of summaryResult.rows as { component: MonitoringComponent; total: number; blocked: number; errors: number }[]) {
-      summary.total += row.total;
-      summary.blocked += row.blocked;
-      summary.errors += row.errors;
+    for (const row of summaryResult.rows as { component: MonitoringComponent; total: number }[]) {
       summary.components[row.component] += row.total;
     }
+    const totals = totalsResult.rows[0] as {
+      total: number;
+      blocked: number;
+      allowed: number;
+      errors: number;
+      unique_source_ips: number;
+    };
+    summary.total = totals.total;
+    summary.blocked = totals.blocked;
+    summary.allowed = totals.allowed;
+    summary.errors = totals.errors;
+    summary.uniqueSourceIps = totals.unique_source_ips;
     const events = localEvents.slice(0, 200);
     res.json({
       events,
@@ -2843,7 +2907,9 @@ app.post(
     const columns = [
       "source", "component", "event_type", "action", "source_ip", "destination_ip",
       "source_port", "destination_port", "protocol", "request_uri", "status_code",
-      "message", "resource_name", "occurred_at",
+      "message", "resource_name", "occurred_at", "request_method", "rule_id",
+      "attack_category", "severity", "engine_version", "crs_version", "transaction_id",
+      "rule_description", "matched_pattern", "user_agent",
     ];
     const values: unknown[] = [];
     const rowPlaceholders = parsed.data.map((event, rowIndex) => {
@@ -2863,11 +2929,24 @@ app.post(
         event.message ?? null,
         event.resourceName ?? null,
         event.timestamp ? new Date(event.timestamp) : new Date(),
+        event.requestMethod ?? null,
+        event.ruleId ?? null,
+        event.attackCategory ?? null,
+        event.severity ?? null,
+        event.engineVersion ?? null,
+        event.crsVersion ?? null,
+        event.transactionId ?? null,
+        event.ruleDescription ?? null,
+        event.matchedPattern ?? null,
+        event.userAgent ?? null,
       );
-      return `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4},
-        $${offset + 5}::inet, $${offset + 6}::inet, $${offset + 7}, $${offset + 8},
-        $${offset + 9}, $${offset + 10}, $${offset + 11}, $${offset + 12},
-        $${offset + 13}, $${offset + 14})`;
+      const placeholders = columns.map((column, columnIndex) => {
+        const placeholder = `$${offset + columnIndex + 1}`;
+        return column === "source_ip" || column === "destination_ip"
+          ? `${placeholder}::inet`
+          : placeholder;
+      });
+      return `(${placeholders.join(", ")})`;
     });
     try {
       await pool.query(
