@@ -107,9 +107,9 @@ const gatewayTabs: { kind: GatewayKind; label: string }[] = [
   { kind: "backend_pool", label: "Backend pools" },
   { kind: "backend_setting", label: "Backend settings" },
   { kind: "health_probe", label: "Health probes" },
+  { kind: "ssl_setting", label: "SSL settings" },
   { kind: "listener", label: "Listeners" },
   { kind: "routing_rule", label: "Routing rules" },
-  { kind: "ssl_setting", label: "SSL settings" },
   { kind: "waf_policy", label: "WAF" },
 ];
 
@@ -988,6 +988,10 @@ export function GatewayWorkspace({
     <>
       <section className="gateway-workspace">
         <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : scope === "api-management" ? "In-house API Management · saved configuration only." : scope === "network-security-group" ? "NSG rules are deployed to the WAF gateway only after preview and confirmation." : scope === "load-balancer" ? "Live load-balancer listeners run on automatically assigned ports." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Listener, pool, and WAF records do not change request routing. Configured health probes perform read-only backend checks." : scope === "network-security-group" ? "This engine filters inbound HTTP/HTTPS requests that pass through the Compose WAF gateway. It is not a host firewall: outbound rules, UDP, arbitrary destination IPs, and non-gateway ports are rejected during validation. No UI action executes shell commands." : scope === "api-management" ? "APIs, backends, products, subscriptions, and request policies are stored and audited here. No proxy is running: API requests are not routed, subscription records do not issue credentials, and limits, IP restrictions, or JWT settings are not enforced." : scope === "load-balancer" ? "HTTP/HTTPS and TCP/UDP traffic is distributed by the live runtime. Endpoints use ports 20000–20199; allow that range in the server and cloud firewalls. These ports bypass the WAF and NSG HTTP filtering. HTTPS uses a self-signed test certificate." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
+        {scope === "application-gateway" && <div className="gateway-workflow">
+          <strong>Recommended setup order</strong>
+          <span>Backend pools → Backend settings → Health probes (optional) → SSL settings (HTTPS only) → Listeners → Routing rules. WAF policies are saved separately; backend health checks are read-only and do not route traffic.</span>
+        </div>}
         <div className="gateway-layout">
           <nav className="gateway-tabs" aria-label={scope === "load-balancer" ? "Load Balancer configuration tabs" : scope === "api-management" ? "API Management configuration tabs" : scope === "edge-delivery" ? "Edge Delivery configuration tabs" : scope === "traffic-manager" ? "Traffic Manager configuration tabs" : scope === "network-security-group" ? "Network Security Group configuration tabs" : "Application Gateway configuration tabs"}>
             {kinds.map(({ kind, label }) => (
