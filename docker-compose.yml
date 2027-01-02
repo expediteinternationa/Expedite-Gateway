@@ -153,7 +153,7 @@ services:
       MODSEC_AUDIT_LOG: /dev/stdout
       MODSEC_AUDIT_LOG_FORMAT: "JSON"
       SERVER_TOKENS: "off"
-      NGINX_ALWAYS_TLS_REDIRECT: "on"
+      NGINX_ALWAYS_TLS_REDIRECT: "off"
       SSL_PORT: "8443"
       SSL_REDIRECT_PORT: "443"
     ports:

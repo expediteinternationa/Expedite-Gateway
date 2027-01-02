@@ -1112,8 +1112,8 @@ export function GatewayWorkspace({
                             : <span className="stored-badge"><i />Stored only</span>}</td>
                         </>}
                         <td>{user && hasModulePermission(user, permissionForGatewayKind(record.kind), "operate") && <div className="gateway-row-actions">
-                          {(record.kind === "nsg_rule" || record.kind === "waf_policy" || record.kind === "url_rule" || record.kind === "load_balancer_rule" || record.kind.startsWith("apim_") || (record.kind === "load_balancer" && Array.isArray(record.config.targets))) && <>
-                            <button className="plain-icon-button" aria-label={`${record.kind === "waf_policy" ? "Manage rules for" : "Edit"} ${record.name}`} title={record.kind === "waf_policy" ? "Manage rules" : "Edit rule"} onClick={() => { setEditingRecord(record); setError(""); setModalOpen(true); }}><Pencil size={14} /></button>
+                          {(record.kind === "backend_pool" || record.kind === "backend_setting" || record.kind === "health_probe" || record.kind === "listener" || record.kind === "routing_rule" || record.kind === "ssl_setting" || record.kind === "nsg_rule" || record.kind === "waf_policy" || record.kind === "url_rule" || record.kind === "load_balancer" || record.kind === "load_balancer_rule" || record.kind.startsWith("apim_")) && <>
+                            <button className="plain-icon-button" aria-label={`${record.kind === "waf_policy" ? "Manage rules for" : "Edit"} ${record.name}`} title={record.kind === "waf_policy" ? "Manage rules" : "Edit configuration"} onClick={() => { setEditingRecord(record); setError(""); setModalOpen(true); }}><Pencil size={14} /></button>
                           </>}
                           {(record.kind === "nsg_rule" || record.kind === "url_rule") && canWrite && <button className="plain-icon-button" aria-label={`Duplicate ${record.name}`} title="Duplicate rule" onClick={() => void duplicateRule(record)}><Plus size={14} /></button>}
                           {(record.kind === "nsg_rule" || record.kind === "url_rule") && <>
@@ -1584,6 +1584,7 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
   const [preview, setPreview] = useState<NsgRulePreview | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [loadBalancerName, setLoadBalancerName] = useState(initialRecord?.name ?? "");
+  const [listenerProtocol, setListenerProtocol] = useState(initialRecord?.config.protocol === "https" ? "https" : "http");
   const [customRules, setCustomRules] = useState<WafCustomRule[]>(() => {
     const savedRules = initialRecord?.config.customRules;
     return Array.isArray(savedRules) ? savedRules.filter(isWafCustomRule) : [];
@@ -1621,6 +1622,9 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
               const stringArrayDefault = (field.name === "apiNames" || field.name === "allowedSourceCidrs") && Array.isArray(savedValue)
                 ? savedValue.filter((value): value is string => typeof value === "string").join("\n")
                 : undefined;
+              const required = field.name === "sslSettingName" && kind === "listener"
+                ? listenerProtocol === "https"
+                : !field.label.includes("optional");
               const textDefault = typeof savedValue === "string" || typeof savedValue === "number"
                 ? savedValue
                 : typeof field.defaultValue === "string" || typeof field.defaultValue === "number"
@@ -1630,7 +1634,11 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
                 {field.type === "checkbox"
                   ? <><input type="checkbox" name={field.name} value="true" defaultChecked={initialRecord ? savedValue === true : field.defaultValue === true} />{field.label}</>
                   : <>{field.label}
-                    {field.type === "select" ? <select name={field.name} required={!field.label.includes("optional")} defaultValue={String(savedValue ?? (field.referenceKind ? "" : field.defaultValue ?? field.options?.[0]?.value ?? ""))}>
+                    {field.type === "select" ? <select
+                      name={field.name}
+                      required={required}
+                      onChange={field.name === "protocol" && kind === "listener" ? (event) => setListenerProtocol(event.currentTarget.value) : undefined}
+                      defaultValue={String(savedValue ?? (field.referenceKind ? "" : field.defaultValue ?? field.options?.[0]?.value ?? ""))}>
                       {field.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                       {field.referenceKind && <><option value="">{referenceOptions.length ? "Select a saved item" : `Save a ${field.referenceKind.replace(/_/g, " ")} first`}</option>{referenceOptions.map((record) => <option key={record.id} value={record.name}>{record.name}</option>)}</>}
                     </select>
@@ -1642,8 +1650,8 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
           </div>
           {kind === "load_balancer" && <div className="load-balancer-endpoint-preview">
             <span>Frontend endpoint</span>
-            <strong>Pending deployment</strong>
-            <small>Compose uses the VM's public IP or configured hostname. Kubernetes can display the address assigned to a LoadBalancer Service. This workspace has not provisioned a live load balancer yet.</small>
+            <strong>Assigned automatically after save</strong>
+            <small>HTTP/HTTPS listeners use an available port in 20000–20199. The live endpoint appears in the list after its listener starts.</small>
           </div>}
           {kind === "waf_policy" && <>
             <fieldset className="waf-managed-groups">
@@ -1679,6 +1687,7 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
           </>}
           {kind === "backend_pool" && <p className="gateway-field-help">Use one HTTP(S) or TCP target per line. Add a backend name as <code>Name | target</code>; add an optional weight after the target. TCP targets require an explicit port.</p>}
           {kind === "health_probe" && <p className="gateway-field-help">Checks start automatically for targets in the selected pool. HTTP/HTTPS probes use the path and expected status; TCP probes test whether the port accepts a connection. Status changes follow the configured healthy and unhealthy thresholds.</p>}
+          {kind === "listener" && <p className="gateway-field-help">HTTPS requires a saved SSL setting; HTTP does not. Listener records are saved configuration and do not change live traffic.</p>}
           {kind === "origin_group" && <p className="gateway-field-help">Use one HTTP(S) URL per line, followed by optional weight (1–100) and priority (1–5; 1 is highest).</p>}
           {kind === "edge_rule_set" && <p className="gateway-field-help">Actions use fixed, validated fields only; scripts and arbitrary header commands are not supported.</p>}
           {kind === "traffic_endpoint" && <p className="gateway-field-help">Geographic profiles require a location; subnet profiles require at least one source CIDR. Other routing methods ignore those optional selectors.</p>}

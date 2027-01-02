@@ -773,6 +773,42 @@ function gatewayConfigReferences(kind: GatewayConfigKind, config: Record<string,
   return refs;
 }
 
+const editableGatewayConfigKinds = new Set<GatewayConfigKind>([
+  "backend_pool",
+  "backend_setting",
+  "health_probe",
+  "listener",
+  "routing_rule",
+  "ssl_setting",
+  "waf_policy",
+  "load_balancer",
+  "load_balancer_rule",
+  "nsg_rule",
+  "url_rule",
+]);
+
+async function hasApplicationGatewayDependents(
+  client: PoolClient,
+  kind: GatewayConfigKind,
+  name: string,
+): Promise<boolean> {
+  const result = await client.query(
+    `SELECT 1 FROM gateway_configs WHERE
+       ($1 = 'backend_pool' AND (
+         (kind = 'health_probe' AND lower(config->>'backendPoolName') = lower($2)) OR
+         (kind = 'routing_rule' AND lower(config->>'backendPoolName') = lower($2)) OR
+         (kind = 'load_balancer' AND lower(config->>'backendPoolName') = lower($2))
+       )) OR
+       ($1 = 'backend_setting' AND kind = 'routing_rule' AND lower(config->>'backendSettingName') = lower($2)) OR
+       ($1 = 'health_probe' AND kind = 'load_balancer' AND lower(config->>'healthProbeName') = lower($2)) OR
+       ($1 = 'listener' AND kind = 'routing_rule' AND lower(config->>'listenerName') = lower($2)) OR
+       ($1 = 'ssl_setting' AND kind = 'listener' AND lower(config->>'sslSettingName') = lower($2))
+     LIMIT 1`,
+    [kind, name],
+  );
+  return (result.rowCount ?? 0) > 0;
+}
+
 function mayManageGatewayConfig(user: AuthenticatedUser, kind: GatewayConfigKind, level: PermissionLevel): boolean {
   return hasModulePermission(user, gatewayModuleForKind(kind), level);
 }
@@ -1985,7 +2021,7 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
     }
 
     const configKind = gatewayConfigKindSchema.safeParse(existing.rows[0].kind);
-    if (!configKind.success || (configKind.data !== "nsg_rule" && configKind.data !== "waf_policy" && configKind.data !== "url_rule" && configKind.data !== "load_balancer" && configKind.data !== "load_balancer_rule")) {
+    if (!configKind.success || !editableGatewayConfigKinds.has(configKind.data)) {
       await client.query("ROLLBACK");
       res.status(404).json({ error: "Editable gateway configuration not found" });
       return;
@@ -2077,6 +2113,13 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
           return;
         }
       }
+      if (["backend_pool", "backend_setting", "health_probe", "listener", "ssl_setting"].includes(editableKind)
+        && String(existing.rows[0].name).toLowerCase() !== name.data.toLowerCase()
+        && await hasApplicationGatewayDependents(client, editableKind, String(existing.rows[0].name))) {
+        await client.query("ROLLBACK");
+        res.status(409).json({ error: "Update or remove dependent configurations before renaming this item" });
+        return;
+      }
       if (editableKind === "load_balancer" && String(existing.rows[0].name).toLowerCase() !== name.data.toLowerCase()) {
         const linkedRules = await client.query(
           "SELECT 1 FROM gateway_configs WHERE kind = 'load_balancer_rule' AND lower(config->>'loadBalancerName') = lower($1)",
@@ -2114,7 +2157,7 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
       );
       if (duplicateName.rowCount && duplicateName.rowCount > 0) {
         await client.query("ROLLBACK");
-        res.status(409).json({ error: `A ${editableKind === "waf_policy" ? "WAF policy" : "load balancer"} with this name already exists` });
+        res.status(409).json({ error: `A ${editableKind.replace(/_/g, " ")} with this name already exists` });
         return;
       }
     }

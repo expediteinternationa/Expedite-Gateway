@@ -31,24 +31,24 @@ npm install --prefix frontend
 npm run dev
 ```
 
-Open `http://localhost:5173` for the development preview. This bypasses the WAF. For the integrated Docker deployment, open `https://localhost` through the local WAF; the initial self-signed certificate will show a browser warning.
+Open `http://localhost:5173` for the development preview. This bypasses the WAF. For the integrated Docker deployment, open `http://localhost` or `https://localhost` through the local WAF; the initial self-signed certificate will show a browser warning on HTTPS.
 
 ## Run the Phase 1 services with Docker Compose
 
 1. Copy `.env.example` to `.env`.
 2. Replace `POSTGRES_PASSWORD` and `JWT_SECRET` with unique random values. Use a hexadecimal value for `POSTGRES_PASSWORD` so it is safe in the internal PostgreSQL connection URL. Do not commit `.env`.
-3. `APP_ORIGIN` must match the browser-facing HTTPS origin and `COOKIE_SECURE=true`.
+3. Set `APP_ORIGIN` to the browser-facing origin. Keep `COOKIE_SECURE=true` for HTTPS-only sign-in; set it to `false` only if you need authenticated access over plain HTTP too.
 4. Start the services:
 
 ```powershell
 docker compose up --build -d
 ```
 
-The UI is served through the WAF at `https://localhost` by default. The gateway binds host ports 80 and 443 on all interfaces; HTTP redirects to HTTPS. The WAF uses a dedicated edge network for published host ports and remains connected to the private network for the NSG enforcer; the frontend, API, and database remain internal to the Compose network. The OWASP image generates a self-signed certificate for initial testing, so browsers show a certificate warning.
+The UI is served through the WAF at `http://localhost` and `https://localhost` by default. HTTP and HTTPS are available independently: HTTP is served without a certificate, while HTTPS uses the OWASP image's generated self-signed test certificate. If port 80 is blocked or unavailable, HTTPS on port 443 still works. The WAF uses a dedicated edge network for published host ports and remains connected to the private network for the NSG enforcer; the frontend, API, and database remain internal to the Compose network.
 
-For public-IP access, set `APP_ORIGIN=https://34.66.182.248` and `COOKIE_SECURE=true` in the server's `.env`. Ensure both the server firewall and cloud firewall allow inbound TCP ports 80 and 443, then recreate the services. The direct-IP certificate is self-signed and not trusted by browsers; use a trusted certificate valid for the IP (or a domain) before production use. Never enter credentials over plain HTTP. Do not expose port 8080 directly, as that bypasses the WAF.
+For public access, set `APP_ORIGIN` to the browser-facing origin and `COOKIE_SECURE=true` for HTTPS sign-in. Ensure the server and cloud firewalls allow inbound TCP port 443; allow port 80 as well if you want HTTP access. To sign in over HTTP, `COOKIE_SECURE` must be `false`, which allows the session cookie to travel without TLS and is not recommended outside local testing. The HTTPS test certificate is self-signed and not trusted by browsers; use a trusted certificate for production. Do not expose port 8080 directly, as that bypasses the WAF.
 
-For an existing `.env`, replace the previous `APP_ORIGIN=http://localhost:8080` value with the browser-facing HTTPS origin before recreating the services. The old frontend host port is no longer published.
+For an existing `.env`, set `APP_ORIGIN` to the origin you use in the browser, then recreate the services. The old frontend host port is no longer published.
 
 The initial gateway origin is `frontend:8080`, the Expedite Gateway UI. The WAF runtime uses OWASP CRS 4.32 in prevention mode and includes the standard CRS protections for SQLi, XSS, LFI/RFI, RCE, PHP, Node.js, protocol enforcement/attacks, HTTP methods, and session fixation. Its allowed HTTP methods include GET, HEAD, POST, OPTIONS, PUT, and DELETE to support the UI's CRUD requests while keeping CRS method enforcement enabled. `MS-ThreatIntel-WebShells` is Microsoft-specific and is not included in OWASP CRS. Inspect gateway access/WAF events with `docker compose logs -f waf-gateway`.
 
@@ -88,7 +88,7 @@ openssl rand -hex 32
 docker compose up --build -d
 ```
 
-Generate independent values for `POSTGRES_PASSWORD` and `JWT_SECRET` and paste them into `.env` before starting the services. For a public deployment, put the UI behind HTTPS and set `APP_ORIGIN` and `COOKIE_SECURE=true`.
+Generate independent values for `POSTGRES_PASSWORD` and `JWT_SECRET` and paste them into `.env` before starting the services. For a public deployment, use HTTPS and set `APP_ORIGIN` and `COOKIE_SECURE=true`.
 
 ## Create the first administrator
 
