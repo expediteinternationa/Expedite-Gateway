@@ -49,6 +49,15 @@ type BackendHealthRecord = {
   lastCheckedAt?: string;
   intervalSeconds?: number;
 };
+type LoadBalancerRuntimeStatus = {
+  id: string;
+  status: "active" | "starting" | "error" | "no_targets" | "no_listener";
+  httpPort?: number;
+  httpStatus?: "starting" | "active" | "error";
+  httpsPort?: number;
+  httpsStatus?: "starting" | "active" | "error";
+};
+type LoadBalancerRuleRuntimeStatus = { id: string; status: "active" | "starting" | "error" | "no_targets" };
 type NsgRulePreview = {
   name: string;
   networkSecurityGroupName: string;
@@ -187,6 +196,13 @@ function formatBackendTargets(targets: GatewayTarget[]): string {
   }).join("\n");
 }
 
+function loadBalancerTargetCount(record: GatewayRecord, records: GatewayRecord[]): number {
+  if (Array.isArray(record.config.targets)) return record.config.targets.length;
+  const poolName = record.config.backendPoolName;
+  const pool = records.find((item) => item.kind === "backend_pool" && item.name === poolName);
+  return Array.isArray(pool?.config.targets) ? pool.config.targets.length : 0;
+}
+
 const definitions: Record<GatewayKind, { label: string; description: string; endpoint: string; fields: Field[]; roles: SessionUser["role"][] }> = {
   backend_pool: {
     label: "Backend pool",
@@ -284,13 +300,13 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
   },
   load_balancer_rule: {
     label: "Load balancing rule",
-    description: "Map an incoming frontend port to a backend port on a saved load balancer.",
+    description: "Add a live TCP or UDP listener with an automatically assigned public port.",
     endpoint: "/api/gateway-configs",
     roles: ["super_admin", "network_admin"],
     fields: [
       { name: "loadBalancerName", label: "Load balancer", type: "select", referenceKind: "load_balancer" },
       { name: "protocol", label: "Protocol", type: "select", options: [{ value: "tcp", label: "TCP" }, { value: "udp", label: "UDP" }] },
-      { name: "frontendPort", label: "Frontend port", type: "number", min: 1, max: 65535, placeholder: "443" },
+      { name: "frontendPort", label: "Configured frontend port (reference)", type: "number", min: 1, max: 65535, placeholder: "443" },
       { name: "backendPort", label: "Backend port", type: "number", min: 1, max: 65535, placeholder: "8080" },
     ],
   },
@@ -588,6 +604,9 @@ export function GatewayWorkspace({
   const [nsgDeployments, setNsgDeployments] = useState<NsgDeploymentRecord[]>([]);
   const [nsgPreview, setNsgPreview] = useState<NsgPolicyPreview | null>(null);
   const [loadingNsgState, setLoadingNsgState] = useState(false);
+  const [loadBalancerStatuses, setLoadBalancerStatuses] = useState<LoadBalancerRuntimeStatus[]>([]);
+  const [loadBalancerRuleStatuses, setLoadBalancerRuleStatuses] = useState<LoadBalancerRuleRuntimeStatus[]>([]);
+  const [loadBalancerStatusError, setLoadBalancerStatusError] = useState("");
   useEffect(() => {
     setSelectedKind(defaultKind);
     setSearch("");
@@ -630,6 +649,42 @@ export function GatewayWorkspace({
       setLoadingNsgState(false);
     }
   }, [onSessionExpired]);
+
+  useEffect(() => {
+    if (scope !== "load-balancer" || !user) {
+      setLoadBalancerStatuses([]);
+      setLoadBalancerRuleStatuses([]);
+      setLoadBalancerStatusError("");
+      return;
+    }
+
+    let active = true;
+    const refresh = async () => {
+      try {
+        const status = await apiRequest<{
+          loadBalancers: LoadBalancerRuntimeStatus[];
+          rules: LoadBalancerRuleRuntimeStatus[];
+        }>("/api/load-balancer-status");
+        if (active) {
+          setLoadBalancerStatuses(status.loadBalancers);
+          setLoadBalancerRuleStatuses(status.rules);
+          setLoadBalancerStatusError("");
+        }
+      } catch (cause) {
+        if (!active) return;
+        if (cause instanceof ApiError && cause.status === 401) onSessionExpired();
+        setLoadBalancerStatuses([]);
+        setLoadBalancerRuleStatuses([]);
+        setLoadBalancerStatusError(cause instanceof Error ? cause.message : "Could not load live load-balancer status.");
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 5_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [onSessionExpired, scope, user]);
 
   useEffect(() => {
     setSelectedRuleIds([]);
@@ -920,11 +975,13 @@ export function GatewayWorkspace({
 
   const nsgRules = records.filter((record) =>
     record.kind === "nsg_rule" && (!selectedNsgName || record.config.networkSecurityGroupName === selectedNsgName));
+  const isLoadBalancerList = scope === "load-balancer" && selectedKind === "load_balancer";
+  const loadBalancerStatusById = new Map(loadBalancerStatuses.map((status) => [status.id, status]));
 
   return (
     <>
       <section className="gateway-workspace">
-        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : scope === "api-management" ? "In-house API Management · saved configuration only." : scope === "network-security-group" ? "NSG rules are deployed to the WAF gateway only after preview and confirmation." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Listener, pool, and WAF records do not change request routing. Configured health probes perform read-only backend checks." : scope === "network-security-group" ? "This engine filters inbound HTTP/HTTPS requests that pass through the Compose WAF gateway. It is not a host firewall: outbound rules, UDP, arbitrary destination IPs, and non-gateway ports are rejected during validation. No UI action executes shell commands." : scope === "api-management" ? "APIs, backends, products, subscriptions, and request policies are stored and audited here. No proxy is running: API requests are not routed, subscription records do not issue credentials, and limits, IP restrictions, or JWT settings are not enforced." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
+        <div className="gateway-disclaimer"><AlertTriangle size={17} /><div><strong>{scope === "application-gateway" ? "Local WAF runtime is protecting the test origin." : scope === "api-management" ? "In-house API Management · saved configuration only." : scope === "network-security-group" ? "NSG rules are deployed to the WAF gateway only after preview and confirmation." : scope === "load-balancer" ? "Live load-balancer listeners run on automatically assigned ports." : "Configuration records are not deployed."}</strong><span>{scope === "application-gateway" ? "HTTP traffic on port 80 redirects to HTTPS on port 443, then passes through OWASP ModSecurity CRS in prevention mode to the Expedite Gateway UI at frontend:8080. The image's generated certificate is self-signed for testing; install a trusted certificate for production. Listener, pool, and WAF records do not change request routing. Configured health probes perform read-only backend checks." : scope === "network-security-group" ? "This engine filters inbound HTTP/HTTPS requests that pass through the Compose WAF gateway. It is not a host firewall: outbound rules, UDP, arbitrary destination IPs, and non-gateway ports are rejected during validation. No UI action executes shell commands." : scope === "api-management" ? "APIs, backends, products, subscriptions, and request policies are stored and audited here. No proxy is running: API requests are not routed, subscription records do not issue credentials, and limits, IP restrictions, or JWT settings are not enforced." : scope === "load-balancer" ? "HTTP/HTTPS and TCP/UDP traffic is distributed by the live runtime. Endpoints use ports 20000–20199; allow that range in the server and cloud firewalls. These ports bypass the WAF and NSG HTTP filtering. HTTPS uses a self-signed test certificate." : "Changes are saved and audited, but no listener, route, load balancer, SSL certificate, health check, or WAF policy is applied to live traffic."}</span></div></div>
         <div className="gateway-layout">
           <nav className="gateway-tabs" aria-label={scope === "load-balancer" ? "Load Balancer configuration tabs" : scope === "api-management" ? "API Management configuration tabs" : scope === "edge-delivery" ? "Edge Delivery configuration tabs" : scope === "traffic-manager" ? "Traffic Manager configuration tabs" : scope === "network-security-group" ? "Network Security Group configuration tabs" : "Application Gateway configuration tabs"}>
             {kinds.map(({ kind, label }) => (
@@ -986,27 +1043,64 @@ export function GatewayWorkspace({
               <div className="table-scroll">
                 <table className="gateway-table">
                   <thead><tr>
-                    <th>{scope === "network-security-group" && hasModulePermission(user, "network_security", "admin") && (selectedKind === "nsg_rule" || selectedKind === "url_rule")
-                      ? <input type="checkbox" aria-label="Select all visible rules" checked={visibleRecords.length > 0 && visibleRecords.every((record) => selectedRuleIds.includes(record.id))} onChange={(event) => setSelectedRuleIds(event.target.checked ? visibleRecords.map((record) => record.id) : [])} />
-                      : null}</th>
-                    <th>NAME</th><th>CONFIGURATION</th><th>CREATED</th><th>STATUS</th><th />
+                    {isLoadBalancerList ? <>
+                      <th>LOAD BALANCER</th><th>ALGORITHM</th><th>BACKEND TARGETS</th><th>STATUS</th>
+                    </> : <>
+                      <th>{scope === "network-security-group" && hasModulePermission(user, "network_security", "admin") && (selectedKind === "nsg_rule" || selectedKind === "url_rule")
+                        ? <input type="checkbox" aria-label="Select all visible rules" checked={visibleRecords.length > 0 && visibleRecords.every((record) => selectedRuleIds.includes(record.id))} onChange={(event) => setSelectedRuleIds(event.target.checked ? visibleRecords.map((record) => record.id) : [])} />
+                        : null}</th>
+                      <th>NAME</th><th>CONFIGURATION</th><th>CREATED</th><th>STATUS</th>
+                    </>}
+                    <th />
                   </tr></thead>
                   <tbody>
-                    {visibleRecords.map((record) => (
+                    {visibleRecords.map((record) => {
+                      const runtimeStatus = loadBalancerStatusById.get(record.id);
+                      const statusLabel = runtimeStatus?.status === "active" ? "Active"
+                        : runtimeStatus?.status === "error" ? "Listener error"
+                        : runtimeStatus?.status === "no_targets" ? "No backends"
+                        : runtimeStatus?.status === "no_listener" ? "No listener"
+                        : loadBalancerStatusError ? "Unavailable" : "Starting";
+                      const ruleRuntimeStatus = loadBalancerRuleStatuses.find((status) => status.id === record.id);
+                      const ruleStatusLabel = ruleRuntimeStatus?.status === "active" ? "Active"
+                        : ruleRuntimeStatus?.status === "error" ? "Listener error"
+                        : ruleRuntimeStatus?.status === "no_targets" ? "No backends"
+                        : loadBalancerStatusError ? "Unavailable" : "Starting";
+                      const targetCount = loadBalancerTargetCount(record, records);
+                      const endpointHost = typeof window === "undefined" ? "localhost" : window.location.hostname;
+                      return (
                       <tr key={record.id}
                         draggable={scope === "network-security-group" && canWrite && !search.trim() && (record.kind === "nsg_rule" || record.kind === "url_rule")}
                         onDragStart={() => setDraggedRuleId(record.id)}
                         onDragOver={(event) => { if (draggedRuleId) event.preventDefault(); }}
                         onDrop={(event) => { event.preventDefault(); void reorderRules(record); }}>
-                        <td>{user && hasModulePermission(user, "network_security", "admin") && (record.kind === "nsg_rule" || record.kind === "url_rule")
-                          ? <input type="checkbox" aria-label={`Select ${record.name}`} checked={selectedRuleIds.includes(record.id)} onChange={(event) => setSelectedRuleIds((current) => event.target.checked ? [...current, record.id] : current.filter((id) => id !== record.id))} />
-                          : null}</td>
-                        <td><strong className="policy-value">{record.name}</strong></td>
-                        <td className="policy-muted">{summarize(record)}</td>
-                        <td className="policy-muted">{new Date(record.created_at).toLocaleDateString()}</td>
-                        <td>{record.kind === "url_rule" || record.kind === "nsg_rule"
-                          ? <span className={`stored-badge ${record.config.enabled === true ? "rule-enabled" : ""}`}><i />{record.config.enabled === true ? "Enabled" : "Disabled"}</span>
-                          : <span className="stored-badge"><i />Stored only</span>}</td>
+                        {isLoadBalancerList ? <>
+                          <td><strong className="policy-value">{record.name}</strong></td>
+                          <td className="policy-muted">{String(record.config.algorithm).replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase())}</td>
+                          <td className="policy-muted">{targetCount}</td>
+                          <td>
+                            <span className={`stored-badge lb-status-${runtimeStatus?.status ?? "starting"}`}><i />{statusLabel}</span>
+                            {runtimeStatus && <div className="load-balancer-endpoints">
+                              {runtimeStatus.httpStatus === "active" && runtimeStatus.httpPort && <a href={`http://${endpointHost}:${runtimeStatus.httpPort}/`} target="_blank" rel="noreferrer">HTTP :{runtimeStatus.httpPort}</a>}
+                              {runtimeStatus.httpsStatus === "active" && runtimeStatus.httpsPort && <a href={`https://${endpointHost}:${runtimeStatus.httpsPort}/`} target="_blank" rel="noreferrer">HTTPS :{runtimeStatus.httpsPort}</a>}
+                            </div>}
+                          </td>
+                        </> : <>
+                          <td>{user && hasModulePermission(user, "network_security", "admin") && (record.kind === "nsg_rule" || record.kind === "url_rule")
+                            ? <input type="checkbox" aria-label={`Select ${record.name}`} checked={selectedRuleIds.includes(record.id)} onChange={(event) => setSelectedRuleIds((current) => event.target.checked ? [...current, record.id] : current.filter((id) => id !== record.id))} />
+                            : null}</td>
+                          <td><strong className="policy-value">{record.name}</strong></td>
+                          <td className="policy-muted">{summarize(record)}</td>
+                          <td className="policy-muted">{new Date(record.created_at).toLocaleDateString()}</td>
+                          <td>{record.kind === "load_balancer_rule"
+                            ? <><span className={`stored-badge lb-status-${ruleRuntimeStatus?.status ?? "starting"}`}><i />{ruleStatusLabel}</span>
+                              {typeof record.config.runtimePort === "number" && <div className="load-balancer-endpoints">
+                                <span>{String(record.config.protocol).toUpperCase()}://{endpointHost}:{record.config.runtimePort}</span>
+                              </div>}</>
+                            : record.kind === "url_rule" || record.kind === "nsg_rule"
+                            ? <span className={`stored-badge ${record.config.enabled === true ? "rule-enabled" : ""}`}><i />{record.config.enabled === true ? "Enabled" : "Disabled"}</span>
+                            : <span className="stored-badge"><i />Stored only</span>}</td>
+                        </>}
                         <td>{user && hasModulePermission(user, permissionForGatewayKind(record.kind), "operate") && <div className="gateway-row-actions">
                           {(record.kind === "nsg_rule" || record.kind === "waf_policy" || record.kind === "url_rule" || record.kind === "load_balancer_rule" || record.kind.startsWith("apim_") || (record.kind === "load_balancer" && Array.isArray(record.config.targets))) && <>
                             <button className="plain-icon-button" aria-label={`${record.kind === "waf_policy" ? "Manage rules for" : "Edit"} ${record.name}`} title={record.kind === "waf_policy" ? "Manage rules" : "Edit rule"} onClick={() => { setEditingRecord(record); setError(""); setModalOpen(true); }}><Pencil size={14} /></button>
@@ -1018,12 +1112,13 @@ export function GatewayWorkspace({
                           {hasModulePermission(user, permissionForGatewayKind(record.kind), "admin") && <button className="plain-icon-button delete-rule" aria-label={`Delete ${record.name}`} onClick={() => void removeConfig(record)}><Trash2 size={15} /></button>}
                         </div>}</td>
                       </tr>
-                    ))}
-                    {visibleRecords.length === 0 && <tr><td className="policy-no-rules" colSpan={6}>{search ? "No configurations match that search." : `No saved ${sectionTitle.toLowerCase()} yet.`}</td></tr>}
+                    );})}
+                    {visibleRecords.length === 0 && <tr><td className="policy-no-rules" colSpan={isLoadBalancerList ? 5 : 6}>{search ? "No configurations match that search." : `No saved ${sectionTitle.toLowerCase()} yet.`}</td></tr>}
                   </tbody>
                 </table>
               </div>
             )}
+            {isLoadBalancerList && loadBalancerStatusError && <div role="status" className="policy-guidance">Live runtime status is unavailable: {loadBalancerStatusError}</div>}
             {user && <div className="policy-footer"><span><ShieldCheck size={14} /> Signed in as {user.email} · {roleLabels[user.role]}</span><span>{visibleRecords.length} {definition.label.toLowerCase()}{visibleRecords.length === 1 ? "" : "s"}</span></div>}
             {scope === "network-security-group" && selectedKind === "nsg_rule" && user && <div className="nsg-deployment-history">
               <strong>Recent policy deployments</strong>
@@ -1037,7 +1132,7 @@ export function GatewayWorkspace({
           </div>}
         </div>
         {scope === "application-gateway" && !showBackendHealth && selectedKind === "waf_policy" && <WafRuleCoverage />}
-        <div className="policy-guidance"><Check size={14} /><span>{scope === "api-management" ? "API definitions and policies can be edited and audited. This in-house control plane does not connect to Azure API Management or enforce requests." : scope === "load-balancer" ? "Load balancer policies are stored separately from Application Gateway listeners and routing rules." : scope === "edge-delivery" ? "Edge Delivery is a self-hosted configuration workspace inspired by Azure Front Door concepts. These saved policies do not provide a CDN or affect live traffic." : scope === "traffic-manager" ? "Traffic Manager records define DNS-routing intent only; no DNS records are published and no health checks or traffic steering run." : scope === "network-security-group" ? "Applied policies filter inbound web requests routed through the WAF gateway. Outbound traffic and host-level firewall rules are not supported by this engine." : scope === "application-gateway" ? "Backend health shows real HTTP, HTTPS, or TCP probes for configured backend pool targets; it does not enable or remove targets from live traffic routing." : "Load Balancers has its own separate navigation page and configuration records."}</span></div>
+        <div className="policy-guidance"><Check size={14} /><span>{scope === "api-management" ? "API definitions and policies can be edited and audited. This in-house control plane does not connect to Azure API Management or enforce requests." : scope === "load-balancer" ? "Active means the listener is bound and ready; it does not guarantee every backend is healthy. HTTP/HTTPS links use the current host and assigned port; HTTPS uses a self-signed test certificate. Load-balancer ports bypass the WAF and NSG HTTP filtering." : scope === "edge-delivery" ? "Edge Delivery is a self-hosted configuration workspace inspired by Azure Front Door concepts. These saved policies do not provide a CDN or affect live traffic." : scope === "traffic-manager" ? "Traffic Manager records define DNS-routing intent only; no DNS records are published and no health checks or traffic steering run." : scope === "network-security-group" ? "Applied policies filter inbound web requests routed through the WAF gateway. Outbound traffic and host-level firewall rules are not supported by this engine." : scope === "application-gateway" ? "Backend health shows real HTTP, HTTPS, or TCP probes for configured backend pool targets; it does not enable or remove targets from live traffic routing." : "Load Balancers has its own separate navigation page and configuration records."}</span></div>
       </section>
       {modalOpen && <GatewayConfigModal
         kind={selectedKind}
@@ -1328,8 +1423,8 @@ function summarize(record: GatewayRecord): string {
     case "routing_rule": return `${config.listenerName} · ${config.pathPrefix} → ${config.backendPoolName} · priority ${config.priority}`;
     case "ssl_setting": return `${config.hostname} · TLS ${config.tlsMinimumVersion} · secret reference`;
     case "waf_policy": return `${config.mode} · ${config.ruleset} · ${Array.isArray(config.managedRuleGroups) ? config.managedRuleGroups.length : managedWafRuleGroups.length} OWASP groups · ${Array.isArray(config.customRules) ? config.customRules.length : 0} custom IP rules · ${config.enabled ? "enabled in saved policy" : "disabled in saved policy"}`;
-    case "load_balancer": return `${String(config.algorithm).replace(/_/g, " ")} · ${Array.isArray(config.targets) ? `${config.targets.length} backend target(s)` : `pool ${config.backendPoolName}`} · endpoint pending deployment`;
-    case "load_balancer_rule": return `${config.loadBalancerName} · ${String(config.protocol).toUpperCase()} ${config.frontendPort} → ${config.backendPort}`;
+    case "load_balancer": return `${String(config.algorithm).replace(/_/g, " ")} · ${Array.isArray(config.targets) ? `${config.targets.length} backend target(s)` : `pool ${config.backendPoolName}`}`;
+    case "load_balancer_rule": return `${config.loadBalancerName} · ${String(config.protocol).toUpperCase()} ${config.frontendPort} → ${config.backendPort} · runtime :${config.runtimePort ?? "allocating"}`;
     case "apim_backend": return `${config.baseUrl}${config.description ? ` · ${config.description}` : ""}`;
     case "apim_api": return `${config.path} · ${config.version} · backend ${config.backendName} · ${config.subscriptionRequired ? "subscription required" : "open"}`;
     case "apim_operation": return `${config.apiName} · ${config.method} ${config.path}`;
@@ -1579,8 +1674,8 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
           {kind === "traffic_endpoint" && <p className="gateway-field-help">Geographic profiles require a location; subnet profiles require at least one source CIDR. Other routing methods ignore those optional selectors.</p>}
           {kind === "nsg_rule" && <p className="gateway-field-help">Enter an IPv4/IPv6 address, CIDR range, or * for any IP. Source and destination ports accept *, one port, or an inclusive range. Select TCP, UDP, or Any; lower priorities run first. This rule is saved for preview only and does not change a live firewall.</p>}
           {kind === "url_rule" && <p className="gateway-field-help">Hostname rules match that exact hostname. Full URL rules require HTTP or HTTPS and match the exact URL (including path and query when provided); fragments are not supported. URL rules are saved only and do not filter live traffic.</p>}
-          {kind === "load_balancer" && <p className="gateway-field-help">Enter one backend IP, host:port, or HTTP(S) URL per line. HTTP(S) URLs may include a base path, such as https://app.example.com/api. Add an optional weight after the address, or a name as Name | address. TCP targets require an explicit port and cannot include a path. These settings are saved only; no live traffic is routed.</p>}
-          {kind === "load_balancer_rule" && <p className="gateway-field-help">This rule maps traffic arriving on the frontend port to the selected backend port using TCP or UDP. Rules are configuration only and do not route live traffic.</p>}
+          {kind === "load_balancer" && <p className="gateway-field-help">Enter one backend IP, host:port, or HTTP(S) URL per line. HTTP(S) URLs may include a base path, such as https://app.example.com/api. Add an optional weight after the address, or a name as Name | address. HTTP/HTTPS listeners are created automatically; TCP targets need a TCP/UDP rule to receive traffic.</p>}
+          {kind === "load_balancer_rule" && <p className="gateway-field-help">The runtime assigns a public listener port from 20000–20199, shown in the status column. The configured frontend port is a reference; traffic is forwarded to the selected backend port on one of this load balancer's targets.</p>}
           {kind === "apim_subscription" && <p className="gateway-field-help">This saves subscriber and product metadata only. It does not issue subscription keys or grant access to a live API.</p>}
           {kind === "apim_policy" && <p className="gateway-field-help">Rate limits, source CIDR restrictions, and JWT issuer/audience settings are saved for future enforcement only. No API requests are currently processed by this workspace.</p>}
           {kind === "nsg_rule" && onPreview && <button type="button" className="button button-secondary nsg-prepare-button" disabled={saving} onClick={() => void preparePreview()}>{saving ? "Preparing…" : "Prepare this NSG rule"}</button>}

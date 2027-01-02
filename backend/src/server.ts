@@ -11,6 +11,7 @@ import type { PoolClient } from "pg";
 import { z } from "zod";
 import { pool } from "./db.js";
 import { getBackendHealthSnapshot, refreshBackendHealth } from "./backendHealth.js";
+import { collectRuntimePorts, NoRuntimePortsError, withRuntimePorts } from "./loadBalancerPorts.js";
 import { validateNsgPolicySnapshot, type NsgPolicySnapshot } from "./nsgPolicy.js";
 import {
   compileLocalLogQuery,
@@ -776,6 +777,47 @@ function mayManageGatewayConfig(user: AuthenticatedUser, kind: GatewayConfigKind
   return hasModulePermission(user, gatewayModuleForKind(kind), level);
 }
 
+async function ensureLoadBalancerRuntimePorts(client: PoolClient): Promise<void> {
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended('load-balancer-runtime-ports', 0))");
+  const configs = await client.query(
+    `SELECT id, kind, config FROM gateway_configs
+     WHERE kind IN ('load_balancer', 'load_balancer_rule')
+     ORDER BY id FOR UPDATE`,
+  );
+  const usedPorts = new Set<number>();
+  for (const row of configs.rows as { id: string; kind: "load_balancer" | "load_balancer_rule"; config: Record<string, unknown> }[]) {
+    const updatedConfig = withRuntimePorts(row.kind, row.config, usedPorts);
+    if (JSON.stringify(updatedConfig) !== JSON.stringify(row.config)) {
+      await client.query("UPDATE gateway_configs SET config = $2::jsonb WHERE id = $1", [row.id, JSON.stringify(updatedConfig)]);
+    }
+  }
+}
+
+async function attachLoadBalancerRuntimePorts(
+  client: PoolClient,
+  id: string,
+  kind: "load_balancer" | "load_balancer_rule",
+  config: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const existing = await client.query(
+    `SELECT kind, config FROM gateway_configs
+     WHERE kind IN ('load_balancer', 'load_balancer_rule') AND id <> $1
+     ORDER BY id`,
+    [id],
+  );
+  const usedPorts = new Set<number>();
+  for (const row of existing.rows as { kind: "load_balancer" | "load_balancer_rule"; config: Record<string, unknown> }[]) {
+    for (const port of collectRuntimePorts(row.kind, row.config)) usedPorts.add(port);
+  }
+  const updatedConfig = withRuntimePorts(kind, config, usedPorts);
+  const updated = await client.query(
+    `UPDATE gateway_configs SET config = $2::jsonb
+     WHERE id = $1 RETURNING id, kind, name, config, created_at`,
+    [id, JSON.stringify(updatedConfig)],
+  );
+  return updated.rows[0] as Record<string, unknown>;
+}
+
 type PolicyDefinition = {
   path: string;
   table: "ip_rules" | "domain_rules" | "port_policies";
@@ -1252,9 +1294,14 @@ app.get("/internal/load-balancers", async (req, res, next) => {
     res.status(404).json({ error: "Not found" });
     return;
   }
+  let client: PoolClient | undefined;
   try {
-    const result = await pool.query(
+    client = await pool.connect();
+    await client.query("BEGIN");
+    await ensureLoadBalancerRuntimePorts(client);
+    const result = await client.query(
       `SELECT load_balancer.id, load_balancer.name, load_balancer.config->>'algorithm' AS algorithm,
+              load_balancer.config->'runtimePorts' AS "runtimePorts",
               CASE WHEN load_balancer.config ? 'targets' THEN load_balancer.config->'targets'
                    ELSE COALESCE(backend_pool.config->'targets', '[]'::jsonb)
               END AS targets
@@ -1264,18 +1311,41 @@ app.get("/internal/load-balancers", async (req, res, next) => {
         AND lower(backend_pool.name) = lower(load_balancer.config->>'backendPoolName')
        WHERE load_balancer.kind = 'load_balancer'`,
     );
+    const ruleResult = await client.query(
+      `SELECT rule.id, rule.name,
+              load_balancer.id AS "loadBalancerId",
+              rule.config->>'protocol' AS protocol,
+              (rule.config->>'frontendPort')::integer AS "frontendPort",
+              (rule.config->>'backendPort')::integer AS "backendPort",
+              (rule.config->>'runtimePort')::integer AS "runtimePort"
+       FROM gateway_configs AS rule
+       JOIN gateway_configs AS load_balancer
+         ON load_balancer.kind = 'load_balancer'
+        AND lower(load_balancer.name) = lower(rule.config->>'loadBalancerName')
+       WHERE rule.kind = 'load_balancer_rule'
+       ORDER BY rule.id`,
+    );
+    await client.query("COMMIT");
     const loadBalancers = result.rows.map((row: {
       id: string;
       name: string;
       algorithm: string;
+      runtimePorts: { http: number; https: number };
       targets: { host: string; port: number; protocol: string; weight: number; basePath?: string }[];
-    }) => ({
-      ...row,
-      targets: row.targets.filter((target) => target.protocol === "http" || target.protocol === "https"),
-    }));
-    res.json({ loadBalancers });
+    }) => row);
+    res.json({ loadBalancers, rules: ruleResult.rows });
   } catch (error) {
+    if (client) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        next(rollbackError);
+        return;
+      }
+    }
     next(error);
+  } finally {
+    client?.release();
   }
 });
 
@@ -1645,6 +1715,14 @@ app.get("/api/backend-health", requireAuth, requireModulePermission("application
   }
 });
 
+app.get("/api/load-balancer-status", requireAuth, requireModulePermission("load_balancer", "read"), async (_req, res, next) => {
+  try {
+    res.json(await callNsgEnforcer("/_internal/nsg/load-balancer-status", "GET"));
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post(
   "/api/gateway-configs/nsg-rule-preview",
   requireAuth,
@@ -1742,6 +1820,9 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
   try {
     client = await pool.connect();
     await client.query("BEGIN");
+    if (kind.data === "load_balancer" || kind.data === "load_balancer_rule") {
+      await ensureLoadBalancerRuntimePorts(client);
+    }
     for (const reference of gatewayConfigReferences(kind.data, config.data as Record<string, unknown>)) {
       const exists = await client.query(
         "SELECT 1 FROM gateway_configs WHERE kind = $1 AND lower(name) = lower($2)",
@@ -1797,7 +1878,15 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
        RETURNING id, kind, name, config, created_at`,
       [kind.data, name.data, JSON.stringify(config.data), req.user!.sub],
     );
-    const saved = result.rows[0] as Record<string, unknown>;
+    let saved = result.rows[0] as Record<string, unknown>;
+    if (kind.data === "load_balancer" || kind.data === "load_balancer_rule") {
+      saved = await attachLoadBalancerRuntimePorts(
+        client,
+        String(saved.id),
+        kind.data,
+        saved.config as Record<string, unknown>,
+      );
+    }
     if (kind.data === "nsg_rule" || kind.data === "url_rule") {
       await markNsgPolicyPending(client, String((config.data as { networkSecurityGroupName: string }).networkSecurityGroupName));
     }
@@ -1816,6 +1905,10 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
         next(rollbackError);
         return;
       }
+    }
+    if (error instanceof NoRuntimePortsError) {
+      res.status(503).json({ error: error.message });
+      return;
     }
     if (isUniqueViolation(error)) {
       const constraint = typeof error === "object" && error !== null && "constraint" in error
@@ -1866,6 +1959,7 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
   try {
     client = await pool.connect();
     await client.query("BEGIN");
+    await ensureLoadBalancerRuntimePorts(client);
     const existing = await client.query(
       "SELECT id, kind, name, config, created_at FROM gateway_configs WHERE id = $1 FOR UPDATE",
       [id.data],
@@ -2011,12 +2105,21 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
       }
     }
 
+    const updatedConfig = { ...(config.data as Record<string, unknown>) };
+    if (editableKind === "load_balancer" || editableKind === "load_balancer_rule") {
+      const currentConfig = existing.rows[0].config as Record<string, unknown>;
+      if (editableKind === "load_balancer" && currentConfig.runtimePorts) {
+        updatedConfig.runtimePorts = currentConfig.runtimePorts;
+      } else if (editableKind === "load_balancer_rule" && currentConfig.runtimePort) {
+        updatedConfig.runtimePort = currentConfig.runtimePort;
+      }
+    }
     const updated = await client.query(
       `UPDATE gateway_configs
        SET name = $2, config = $3::jsonb, updated_at = now()
        WHERE id = $1
        RETURNING id, kind, name, config, created_at`,
-      [id.data, name.data, JSON.stringify(config.data)],
+      [id.data, name.data, JSON.stringify(updatedConfig)],
     );
     if (editableKind === "nsg_rule" || editableKind === "url_rule") {
       const oldGroupName = String((existing.rows[0].config as { networkSecurityGroupName: string }).networkSecurityGroupName);
@@ -2041,6 +2144,10 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
         next(rollbackError);
         return;
       }
+    }
+    if (error instanceof NoRuntimePortsError) {
+      res.status(503).json({ error: error.message });
+      return;
     }
     if (isUniqueViolation(error)) {
       const constraint = typeof error === "object" && error !== null && "constraint" in error

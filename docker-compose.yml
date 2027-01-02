@@ -130,6 +130,11 @@ services:
     networks:
       - default
       - nsg-private
+    ports:
+      - "${GATEWAY_BIND:-0.0.0.0}:20000-20199:20000-20199/tcp"
+      - "${GATEWAY_BIND:-0.0.0.0}:20000-20199:20000-20199/udp"
+    volumes:
+      - gateway-certs:/waf-certificates:ro
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
@@ -154,6 +159,8 @@ services:
     ports:
       - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_HTTP_PORT:-80}:8080"
       - "${GATEWAY_BIND:-0.0.0.0}:${GATEWAY_HTTPS_PORT:-443}:8443"
+    volumes:
+      - gateway-certs:/etc/nginx/conf
     depends_on:
       nsg-enforcer:
         condition: service_healthy
@@ -164,6 +171,7 @@ services:
 
 volumes:
   gateway-data:
+  gateway-certs:
 
 networks:
   default: {}
