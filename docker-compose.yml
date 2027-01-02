@@ -143,6 +143,7 @@ services:
       BACKEND: http://nsg-enforcer:3002
       PORT: 8080
       MODSEC_RULE_ENGINE: "On"
+      ALLOWED_METHODS: "GET HEAD POST OPTIONS PUT DELETE"
       MODSEC_AUDIT_ENGINE: "RelevantOnly"
       MODSEC_AUDIT_LOG: /dev/stdout
       MODSEC_AUDIT_LOG_FORMAT: "JSON"
@@ -158,6 +159,7 @@ services:
         condition: service_healthy
     networks:
       - nsg-private
+      - gateway-edge
     restart: unless-stopped
 
 volumes:
@@ -165,5 +167,6 @@ volumes:
 
 networks:
   default: {}
+  gateway-edge: {}
   nsg-private:
     internal: true

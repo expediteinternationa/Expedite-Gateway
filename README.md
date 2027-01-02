@@ -44,13 +44,13 @@ Open `http://localhost:5173` for the development preview. This bypasses the WAF.
 docker compose up --build -d
 ```
 
-The UI is served through the WAF at `https://localhost` by default. The gateway binds host ports 80 and 443 on all interfaces; HTTP redirects to HTTPS. The frontend, API, and database remain internal to the Compose network. The OWASP image generates a self-signed certificate for initial testing, so browsers show a certificate warning.
+The UI is served through the WAF at `https://localhost` by default. The gateway binds host ports 80 and 443 on all interfaces; HTTP redirects to HTTPS. The WAF uses a dedicated edge network for published host ports and remains connected to the private network for the NSG enforcer; the frontend, API, and database remain internal to the Compose network. The OWASP image generates a self-signed certificate for initial testing, so browsers show a certificate warning.
 
 For public-IP access, set `APP_ORIGIN=https://34.66.182.248` and `COOKIE_SECURE=true` in the server's `.env`. Ensure both the server firewall and cloud firewall allow inbound TCP ports 80 and 443, then recreate the services. The direct-IP certificate is self-signed and not trusted by browsers; use a trusted certificate valid for the IP (or a domain) before production use. Never enter credentials over plain HTTP. Do not expose port 8080 directly, as that bypasses the WAF.
 
 For an existing `.env`, replace the previous `APP_ORIGIN=http://localhost:8080` value with the browser-facing HTTPS origin before recreating the services. The old frontend host port is no longer published.
 
-The initial gateway origin is `frontend:8080`, the Expedite Gateway UI. The WAF runtime uses OWASP CRS 4.32 in prevention mode and includes the standard CRS protections for SQLi, XSS, LFI/RFI, RCE, PHP, Node.js, protocol enforcement/attacks, HTTP methods, and session fixation. `MS-ThreatIntel-WebShells` is Microsoft-specific and is not included in OWASP CRS. Inspect gateway access/WAF events with `docker compose logs -f waf-gateway`.
+The initial gateway origin is `frontend:8080`, the Expedite Gateway UI. The WAF runtime uses OWASP CRS 4.32 in prevention mode and includes the standard CRS protections for SQLi, XSS, LFI/RFI, RCE, PHP, Node.js, protocol enforcement/attacks, HTTP methods, and session fixation. Its allowed HTTP methods include GET, HEAD, POST, OPTIONS, PUT, and DELETE to support the UI's CRUD requests while keeping CRS method enforcement enabled. `MS-ThreatIntel-WebShells` is Microsoft-specific and is not included in OWASP CRS. Inspect gateway access/WAF events with `docker compose logs -f waf-gateway`.
 
 On a new database volume, Compose initializes the policy tables and gateway configuration table from migrations `002-network-policies.sql` through `011-api-management.sql`. For an existing database, apply any unapplied migrations from `002` through `007`; Compose runs `008-user-management.sql` through `011-api-management.sql` automatically before starting the API.
 
@@ -156,3 +156,10 @@ The UI uses the supplied compact logo mark alongside the Expedite Gateway produc
 ## ----------------------------------------------
 #docker compose --profile admin-reset run --build --rm admin-reset
 # docker compose --profile bootstrap run --build --rm admin-bootstrap
+
+docker compose logs -f       # follow service logs
+docker compose down           # stop and remove containers; keeps database data
+
+docker compose logs --since=10m waf-gateway | grep -E 'Access denied|ModSecurity|id "'
+docker compose logs --since=10m backend | tail -50
+docker compose exec waf-gateway printenv ALLOWED_METHODS
