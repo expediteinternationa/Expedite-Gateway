@@ -14,6 +14,15 @@ import { getBackendHealthSnapshot, refreshBackendHealth } from "./backendHealth.
 import { collectRuntimePorts, NoRuntimePortsError, withRuntimePorts } from "./loadBalancerPorts.js";
 import { validateNsgPolicySnapshot, type NsgPolicySnapshot } from "./nsgPolicy.js";
 import {
+  activateUploadedCertificate,
+  CertificateUploadError,
+  getActiveCertificateId,
+  prepareCertificateStorage,
+  validateActiveCertificateHostname,
+  type CertificateUpload,
+  WafCertificateReloadError,
+} from "./sslCertificateUpload.js";
+import {
   compileLocalLogQuery,
   emptyMonitoringSummary,
   getSelfHostedLogSourceStatus,
@@ -31,6 +40,8 @@ const allowedOrigin = process.env.APP_ORIGIN;
 if (!jwtSecret || jwtSecret.length < 32) {
   throw new Error("JWT_SECRET must be set to a random value of at least 32 characters");
 }
+
+if (process.env.WAF_CERTIFICATE_DIR) prepareCertificateStorage();
 
 app.disable("x-powered-by");
 app.use(helmet());
@@ -507,7 +518,7 @@ const apimPolicySchema = z.object({
     }
   }
 });
-const gatewayConfigSchemas: Record<GatewayConfigKind, z.ZodTypeAny> = {
+const gatewayConfigSchemas = {
   backend_pool: z.object({
     targets: z.array(gatewayTargetSchema).min(1).max(32),
   }),
@@ -547,10 +558,21 @@ const gatewayConfigSchemas: Record<GatewayConfigKind, z.ZodTypeAny> = {
   }),
   ssl_setting: z.object({
     hostname: gatewayHostSchema,
+    certificateSource: z.enum(["external", "uploaded"]).default("external"),
     certificateSecretRef: z.string().trim().min(2).max(128)
       .regex(/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/)
-      .refine((value) => !value.includes(".."), "Secret reference cannot contain parent path segments"),
+      .refine((value) => !value.includes(".."), "Secret reference cannot contain parent path segments")
+      .optional(),
+    certificateUploadId: z.string().uuid().optional(),
+    certificateActive: z.boolean().optional(),
     tlsMinimumVersion: z.enum(["1.2", "1.3"]),
+  }).superRefine((config, context) => {
+    if (config.certificateSource === "external" && !config.certificateSecretRef) {
+      context.addIssue({ code: "custom", path: ["certificateSecretRef"], message: "External certificates require a secret reference" });
+    }
+    if (config.certificateSource === "uploaded" && (!config.certificateUploadId || config.certificateActive !== true)) {
+      context.addIssue({ code: "custom", path: ["certificateUploadId"], message: "Uploaded certificates must be installed on the live WAF" });
+    }
   }),
   waf_policy: z.object({
     mode: z.enum(["detection", "prevention"]),
@@ -720,7 +742,27 @@ const gatewayConfigSchemas: Record<GatewayConfigKind, z.ZodTypeAny> = {
   network_security_group: networkSecurityGroupSchema,
   nsg_rule: nsgRuleSchema,
   url_rule: urlRuleSchema,
-};
+} satisfies Record<GatewayConfigKind, z.ZodTypeAny>;
+
+const sslCertificateUploadRequestSchema = z.object({
+  name: gatewayNameSchema,
+  config: z.object({
+    hostname: gatewayHostSchema,
+    tlsMinimumVersion: z.enum(["1.2", "1.3"]),
+  }),
+  format: z.enum(["pem", "pfx"]),
+  certificateBase64: z.string().max(700000).optional(),
+  privateKeyBase64: z.string().max(700000).optional(),
+  bundleBase64: z.string().max(700000).optional(),
+  password: z.string().max(1024).refine((value) => !/[\r\n]/.test(value), "Password cannot contain line breaks").optional(),
+}).superRefine((request, context) => {
+  if (request.format === "pem" && (!request.certificateBase64 || !request.privateKeyBase64)) {
+    context.addIssue({ code: "custom", path: ["certificateBase64"], message: "PEM uploads require both a certificate and a private key file" });
+  }
+  if (request.format === "pfx" && !request.bundleBase64) {
+    context.addIssue({ code: "custom", path: ["bundleBase64"], message: "PFX/PKCS#12 uploads require a bundle file" });
+  }
+});
 
 function gatewayModuleForKind(kind: GatewayConfigKind): PermissionModule {
   if (kind === "waf_policy") return "waf";
@@ -1897,6 +1939,13 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
     });
     return;
   }
+  if (kind.data === "ssl_setting") {
+    const sslConfig = gatewayConfigSchemas.ssl_setting.safeParse(req.body?.config);
+    if (sslConfig.success && sslConfig.data.certificateSource === "uploaded") {
+      res.status(400).json({ error: "Upload certificates through the SSL setting certificate upload form" });
+      return;
+    }
+  }
 
   let client: PoolClient | undefined;
   try {
@@ -2043,6 +2092,177 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
   }
 });
 
+async function saveUploadedSslSetting(req: AuthenticatedRequest, res: Response, next: NextFunction, existingId?: string): Promise<void> {
+  const parsed = sslCertificateUploadRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid uploaded SSL certificate configuration", details: parsed.error.issues });
+    return;
+  }
+  if (!process.env.WAF_CERTIFICATE_DIR) {
+    res.status(503).json({ error: "Direct certificate upload is available only when the live WAF certificate volume is mounted." });
+    return;
+  }
+  if (!mayManageGatewayConfig(req.user!, "ssl_setting", "operate")) {
+    res.status(403).json({ error: "You do not have permission to operate this module" });
+    return;
+  }
+
+  const name = parsed.data.name;
+  const id = existingId ?? randomUUID();
+  const upload: CertificateUpload = {
+    format: parsed.data.format,
+    hostname: parsed.data.config.hostname,
+    ...(parsed.data.certificateBase64 ? { certificateBase64: parsed.data.certificateBase64 } : {}),
+    ...(parsed.data.privateKeyBase64 ? { privateKeyBase64: parsed.data.privateKeyBase64 } : {}),
+    ...(parsed.data.bundleBase64 ? { bundleBase64: parsed.data.bundleBase64 } : {}),
+    ...(parsed.data.password ? { password: parsed.data.password } : {}),
+  };
+  let client: PoolClient | undefined;
+  let restoreCertificate: (() => Promise<void>) | undefined;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended('active-waf-certificate', 0))");
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`gateway-config-name:ssl_setting:${name.toLowerCase()}`],
+    );
+
+    let existing: Record<string, unknown> | undefined;
+    if (existingId) {
+      const current = await client.query(
+        "SELECT id, kind, name, config, created_at FROM gateway_configs WHERE id = $1 AND kind = 'ssl_setting' FOR UPDATE",
+        [existingId],
+      );
+      if (current.rowCount === 0) {
+        await client.query("ROLLBACK");
+        res.status(404).json({ error: "SSL setting to edit was not found" });
+        return;
+      }
+      existing = current.rows[0] as Record<string, unknown>;
+      if (String(existing.name).toLowerCase() !== name.toLowerCase()
+        && await hasGatewayConfigDependents(client, "ssl_setting", String(existing.name))) {
+        await client.query("ROLLBACK");
+        res.status(409).json({ error: "Update or remove dependent configurations before renaming this SSL setting" });
+        return;
+      }
+    }
+
+    const activeSettings = await client.query(
+      `SELECT id FROM gateway_configs
+       WHERE kind = 'ssl_setting' AND config->>'certificateActive' = 'true' AND id <> $1
+       FOR UPDATE`,
+      [id],
+    );
+    if (activeSettings.rowCount && activeSettings.rowCount > 0) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: "A live WAF certificate is already configured. Edit that SSL setting to replace it." });
+      return;
+    }
+
+    const duplicate = await client.query(
+      "SELECT 1 FROM gateway_configs WHERE kind = 'ssl_setting' AND lower(name) = lower($1) AND id <> $2",
+      [name, id],
+    );
+    if (duplicate.rowCount && duplicate.rowCount > 0) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: "An SSL setting with this name already exists" });
+      return;
+    }
+
+    const config = gatewayConfigSchemas.ssl_setting.safeParse({
+      ...parsed.data.config,
+      certificateSource: "uploaded",
+      certificateUploadId: id,
+      certificateActive: true,
+    });
+    if (!config.success) {
+      await client.query("ROLLBACK");
+      res.status(400).json({ error: "Invalid uploaded SSL setting", details: config.error.issues });
+      return;
+    }
+
+    let saved: Record<string, unknown>;
+    if (existing) {
+      const updated = await client.query(
+        `UPDATE gateway_configs SET name = $2, config = $3::jsonb, updated_at = now()
+         WHERE id = $1
+         RETURNING id, kind, name, config, created_at`,
+        [id, name, JSON.stringify(config.data)],
+      );
+      saved = updated.rows[0] as Record<string, unknown>;
+    } else {
+      const inserted = await client.query(
+        `INSERT INTO gateway_configs (id, kind, name, config, created_by)
+         VALUES ($1, 'ssl_setting', $2, $3::jsonb, $4)
+         RETURNING id, kind, name, config, created_at`,
+        [id, name, JSON.stringify(config.data), req.user!.sub],
+      );
+      saved = inserted.rows[0] as Record<string, unknown>;
+    }
+
+    restoreCertificate = await activateUploadedCertificate(upload, id);
+    await client.query(
+      `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
+       VALUES ($1, $2, 'ssl_setting', $3, $4::jsonb)`,
+      [
+        req.user!.sub,
+        existing ? "gateway_config.updated" : "gateway_config.created",
+        id,
+        JSON.stringify({ ...(existing ? { before: existing } : {}), after: saved }),
+      ],
+    );
+    await client.query("COMMIT");
+    restoreCertificate = undefined;
+    res.status(existing ? 200 : 201).json({ config: saved });
+  } catch (error) {
+    if (client) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        next(rollbackError);
+        return;
+      }
+    }
+    if (restoreCertificate) {
+      try {
+        await restoreCertificate();
+      } catch (restoreError) {
+        next(new AggregateError([error, restoreError], "The certificate update failed and the previous certificate could not be restored"));
+        return;
+      }
+    }
+    if (error instanceof WafCertificateReloadError) {
+      res.status(503).json({ error: error.message });
+      return;
+    }
+    if (error instanceof CertificateUploadError) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+    if (isUniqueViolation(error)) {
+      res.status(409).json({ error: "An SSL setting with this name already exists" });
+      return;
+    }
+    next(error);
+  } finally {
+    client?.release();
+  }
+}
+
+app.post("/api/gateway-configs/ssl-setting-upload", requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  await saveUploadedSslSetting(req, res, next);
+});
+
+app.put("/api/gateway-configs/:id/ssl-setting-upload", requireAuth, async (req: AuthenticatedRequest, res, next) => {
+  const id = z.string().uuid().safeParse(req.params.id);
+  if (!id.success) {
+    res.status(400).json({ error: "Invalid SSL setting ID" });
+    return;
+  }
+  await saveUploadedSslSetting(req, res, next, id.data);
+});
+
 app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedRequest, res, next) => {
   const id = z.string().uuid().safeParse(req.params.id);
   const name = gatewayNameSchema.safeParse(req.body?.name);
@@ -2089,6 +2309,33 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
       await client.query("ROLLBACK");
       res.status(400).json({ error: "Invalid gateway configuration", details: config.error.issues });
       return;
+    }
+    if (editableKind === "ssl_setting") {
+      const sslConfig = gatewayConfigSchemas.ssl_setting.safeParse(req.body?.config);
+      if (!sslConfig.success) {
+        await client.query("ROLLBACK");
+        res.status(400).json({ error: "Invalid SSL setting", details: sslConfig.error.issues });
+        return;
+      }
+      const currentConfig = existing.rows[0].config as Record<string, unknown>;
+      if (sslConfig.data.certificateSource === "uploaded") {
+        if (sslConfig.data.certificateUploadId !== id.data || getActiveCertificateId() !== id.data) {
+          await client.query("ROLLBACK");
+          res.status(409).json({ error: "Upload a replacement certificate through the SSL setting form before marking it active" });
+          return;
+        }
+        try {
+          validateActiveCertificateHostname(sslConfig.data.hostname);
+        } catch (error) {
+          await client.query("ROLLBACK");
+          res.status(400).json({ error: error instanceof Error ? error.message : "The active certificate is invalid" });
+          return;
+        }
+      } else if (currentConfig.certificateActive === true && getActiveCertificateId() === id.data) {
+        await client.query("ROLLBACK");
+        res.status(409).json({ error: "Replace the active WAF certificate before changing this setting to an external reference" });
+        return;
+      }
     }
 
     if (editableKind === "nsg_rule" || editableKind === "url_rule") {
@@ -2304,6 +2551,14 @@ app.delete("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReq
     if (!mayManageGatewayConfig(req.user!, configRecord.kind, "admin")) {
       await client.query("ROLLBACK");
       res.status(403).json({ error: "Your role cannot manage this gateway configuration" });
+      return;
+    }
+
+    if (configRecord.kind === "ssl_setting"
+      && configRecord.config.certificateActive === true
+      && getActiveCertificateId() === configRecord.id) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: "The active live WAF certificate cannot be deleted. Upload a replacement certificate first." });
       return;
     }
 

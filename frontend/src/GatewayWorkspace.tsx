@@ -267,12 +267,13 @@ const definitions: Record<GatewayKind, { label: string; description: string; end
   },
   ssl_setting: {
     label: "SSL setting",
-    description: "Reference a certificate stored outside the app; private keys are never uploaded here.",
+    description: "Upload a certificate for the live WAF HTTPS listener or use an external certificate reference.",
     endpoint: "/api/gateway-configs",
     roles: ["super_admin", "network_admin"],
     fields: [
+      { name: "certificateSource", label: "Certificate source", type: "select", defaultValue: "uploaded", options: [{ value: "uploaded", label: "Upload certificate files" }, { value: "external", label: "Secret-store reference" }] },
       { name: "hostname", label: "Certificate hostname", type: "text", placeholder: "app.example.com" },
-      { name: "certificateSecretRef", label: "Certificate secret reference", type: "text", placeholder: "vault/expedite/app-cert" },
+      { name: "certificateSecretRef", label: "External certificate secret reference", type: "text", placeholder: "vault/expedite/app-cert" },
       { name: "tlsMinimumVersion", label: "Minimum TLS version", type: "select", options: [{ value: "1.2", label: "TLS 1.2" }, { value: "1.3", label: "TLS 1.3" }] },
     ],
   },
@@ -749,10 +750,52 @@ export function GatewayWorkspace({
     setSaving(true);
     setError("");
     try {
-      const saved = await apiRequest<{ config: GatewayRecord }>(editingRecord ? `/api/gateway-configs/${encodeURIComponent(editingRecord.id)}` : definition.endpoint, {
-        method: editingRecord ? "PUT" : "POST",
-        body: JSON.stringify({ kind: selectedKind, name: String(form.get("name") ?? "").trim(), config }),
-      });
+      let saved: { config: GatewayRecord };
+      if (selectedKind === "ssl_setting" && config.certificateSource === "uploaded") {
+        const format = String(form.get("certificateUploadFormat") ?? "pem");
+        const certificateFile = form.get("certificateFile");
+        const privateKeyFile = form.get("privateKeyFile");
+        const bundleFile = form.get("bundleFile");
+        const hasCertificateFiles = [certificateFile, privateKeyFile, bundleFile]
+          .some((value) => value instanceof File && value.size > 0);
+        if (hasCertificateFiles) {
+          if (format === "pem" && (!(certificateFile instanceof File) || !(privateKeyFile instanceof File)
+            || certificateFile.size === 0 || privateKeyFile.size === 0)) {
+            throw new Error("Choose both the PEM certificate and matching private key files.");
+          }
+          if (format === "pfx" && (!(bundleFile instanceof File) || bundleFile.size === 0)) {
+            throw new Error("Choose a PFX/PKCS#12 bundle file.");
+          }
+          const uploadBody = {
+            name: String(form.get("name") ?? "").trim(),
+            config: { hostname: String(config.hostname), tlsMinimumVersion: String(config.tlsMinimumVersion) },
+            format,
+            ...(format === "pem" && certificateFile instanceof File && privateKeyFile instanceof File
+              ? { certificateBase64: await fileToBase64(certificateFile), privateKeyBase64: await fileToBase64(privateKeyFile) }
+              : {}),
+            ...(format === "pfx" && bundleFile instanceof File ? { bundleBase64: await fileToBase64(bundleFile) } : {}),
+            ...(String(form.get("certificatePassword") ?? "") ? { password: String(form.get("certificatePassword")) } : {}),
+          };
+          saved = await apiRequest<{ config: GatewayRecord }>(
+            editingRecord
+              ? `/api/gateway-configs/${encodeURIComponent(editingRecord.id)}/ssl-setting-upload`
+              : "/api/gateway-configs/ssl-setting-upload",
+            { method: editingRecord ? "PUT" : "POST", body: JSON.stringify(uploadBody) },
+          );
+        } else if (editingRecord && config.certificateUploadId && config.certificateActive === true) {
+          saved = await apiRequest<{ config: GatewayRecord }>(`/api/gateway-configs/${encodeURIComponent(editingRecord.id)}`, {
+            method: "PUT",
+            body: JSON.stringify({ kind: selectedKind, name: String(form.get("name") ?? "").trim(), config }),
+          });
+        } else {
+          throw new Error("Upload a certificate and private key (or PFX/PKCS#12 bundle) to use HTTPS.");
+        }
+      } else {
+        saved = await apiRequest<{ config: GatewayRecord }>(editingRecord ? `/api/gateway-configs/${encodeURIComponent(editingRecord.id)}` : definition.endpoint, {
+          method: editingRecord ? "PUT" : "POST",
+          body: JSON.stringify({ kind: selectedKind, name: String(form.get("name") ?? "").trim(), config }),
+        });
+      }
       setRecords((current) => editingRecord
         ? current.map((record) => record.id === saved.config.id ? saved.config : record)
         : [saved.config, ...current]);
@@ -1224,8 +1267,20 @@ function buildConfig(kind: GatewayKind, form: FormData): GatewayConfig {
       return { host: value("host"), protocol: value("protocol"), port: number("port"), ...(value("sslSettingName") ? { sslSettingName: value("sslSettingName") } : {}) };
     case "routing_rule":
       return { listenerName: value("listenerName"), pathPrefix: value("pathPrefix"), backendPoolName: value("backendPoolName"), backendSettingName: value("backendSettingName"), priority: number("priority") };
-    case "ssl_setting":
-      return { hostname: value("hostname"), certificateSecretRef: value("certificateSecretRef"), tlsMinimumVersion: value("tlsMinimumVersion") };
+    case "ssl_setting": {
+      const certificateSource = value("certificateSource") === "uploaded" ? "uploaded" : "external";
+      return {
+        hostname: value("hostname"),
+        certificateSource,
+        ...(certificateSource === "external"
+          ? { certificateSecretRef: value("certificateSecretRef") }
+          : {
+              ...(value("certificateUploadId") ? { certificateUploadId: value("certificateUploadId") } : {}),
+              ...(checkbox("certificateActive") ? { certificateActive: true } : {}),
+            }),
+        tlsMinimumVersion: value("tlsMinimumVersion"),
+      };
+    }
     case "waf_policy":
       {
         let customRules: unknown;
@@ -1421,6 +1476,16 @@ function pluralize(label: string): string {
   return `${label}s`;
 }
 
+async function fileToBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  const chunkSize = 32 * 1024;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
 function summarize(record: GatewayRecord): string {
   const config = record.config;
   switch (record.kind) {
@@ -1429,7 +1494,7 @@ function summarize(record: GatewayRecord): string {
     case "health_probe": return `${String(config.protocol).toUpperCase()} ${config.path} · pool ${config.backendPoolName}`;
     case "listener": return `${String(config.protocol).toUpperCase()}://${config.host}:${config.port}${config.sslSettingName ? ` · SSL ${config.sslSettingName}` : ""}`;
     case "routing_rule": return `${config.listenerName} · ${config.pathPrefix} → ${config.backendPoolName} · priority ${config.priority}`;
-    case "ssl_setting": return `${config.hostname} · TLS ${config.tlsMinimumVersion} · secret reference`;
+    case "ssl_setting": return `${config.hostname} · TLS ${config.tlsMinimumVersion} · ${config.certificateSource === "uploaded" ? (config.certificateActive === true ? "active on live WAF" : "uploaded certificate") : "external secret reference"}`;
     case "waf_policy": return `${config.mode} · ${config.ruleset} · ${Array.isArray(config.managedRuleGroups) ? config.managedRuleGroups.length : managedWafRuleGroups.length} OWASP groups · ${Array.isArray(config.customRules) ? config.customRules.length : 0} custom IP rules · ${config.enabled ? "enabled in saved policy" : "disabled in saved policy"}`;
     case "load_balancer": return `${String(config.algorithm).replace(/_/g, " ")} · ${Array.isArray(config.targets) ? `${config.targets.length} backend target(s)` : `pool ${config.backendPoolName}`}`;
     case "load_balancer_rule": return `${config.loadBalancerName} · ${String(config.protocol).toUpperCase()} ${config.frontendPort} → ${config.backendPort} · runtime :${config.runtimePort ?? "allocating"}`;
@@ -1583,6 +1648,10 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
   const [previewError, setPreviewError] = useState("");
   const [loadBalancerName, setLoadBalancerName] = useState(initialRecord?.name ?? "");
   const [listenerProtocol, setListenerProtocol] = useState(initialRecord?.config.protocol === "https" ? "https" : "http");
+  const [sslCertificateSource, setSslCertificateSource] = useState(
+    initialRecord?.config.certificateSource === "uploaded" ? "uploaded" : initialRecord ? "external" : "uploaded",
+  );
+  const [sslCertificateFormat, setSslCertificateFormat] = useState<"pem" | "pfx">("pem");
   const [customRules, setCustomRules] = useState<WafCustomRule[]>(() => {
     const savedRules = initialRecord?.config.customRules;
     return Array.isArray(savedRules) ? savedRules.filter(isWafCustomRule) : [];
@@ -1612,6 +1681,7 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
             : <input required name="name" maxLength={100} placeholder={kind === "nsg_rule" ? "e.g. Allow-HTTPS" : kind === "url_rule" ? "e.g. Block-social-site" : kind === "load_balancer_rule" ? "e.g. HTTPS-to-apps" : `e.g. Production ${definition.label}`} defaultValue={initialRecord?.name} autoFocus />}</label>
           <div className="gateway-form-fields">
             {definition.fields.map((field) => {
+              if (kind === "ssl_setting" && field.name === "certificateSecretRef" && sslCertificateSource === "uploaded") return null;
               const referenceOptions = field.referenceKind ? records.filter((record) => record.kind === field.referenceKind) : [];
               const savedValue = initialRecord?.config[field.name];
               const backendTargetsDefault = field.name === "targets" && Array.isArray(savedValue)
@@ -1622,7 +1692,9 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
                 : undefined;
               const required = field.name === "sslSettingName" && kind === "listener"
                 ? listenerProtocol === "https"
-                : !field.label.includes("optional");
+                : field.name === "certificateSecretRef" && kind === "ssl_setting"
+                  ? sslCertificateSource === "external"
+                  : !field.label.includes("optional");
               const sslNotApplicable = field.name === "sslSettingName"
                 && kind === "listener"
                 && listenerProtocol !== "https";
@@ -1639,8 +1711,14 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
                       name={field.name}
                       required={required}
                       disabled={sslNotApplicable}
-                      onChange={field.name === "protocol" && kind === "listener" ? (event) => setListenerProtocol(event.currentTarget.value) : undefined}
-                      defaultValue={String(savedValue ?? (field.referenceKind ? "" : field.defaultValue ?? field.options?.[0]?.value ?? ""))}>
+                      onChange={field.name === "protocol" && kind === "listener"
+                        ? (event) => setListenerProtocol(event.currentTarget.value)
+                        : field.name === "certificateSource" && kind === "ssl_setting"
+                          ? (event) => setSslCertificateSource(event.currentTarget.value)
+                          : undefined}
+                      defaultValue={String(field.name === "certificateSource" && kind === "ssl_setting"
+                        ? sslCertificateSource
+                        : savedValue ?? (field.referenceKind ? "" : field.defaultValue ?? field.options?.[0]?.value ?? ""))}>
                       {field.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
                       {field.referenceKind && <><option value="">{sslNotApplicable ? "Not required for HTTP" : referenceOptions.length ? "Select a saved item" : `Save a ${field.referenceKind.replace(/_/g, " ")} first`}</option>{referenceOptions.map((record) => <option key={record.id} value={record.name}>{record.name}</option>)}</>}
                     </select>
@@ -1650,6 +1728,36 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
               </label>;
             })}
           </div>
+          {kind === "ssl_setting" && sslCertificateSource === "uploaded" && <>
+            <label className="form-label">Certificate upload format
+              <select name="certificateUploadFormat" value={sslCertificateFormat} onChange={(event) => {
+                if (event.currentTarget.value === "pem" || event.currentTarget.value === "pfx") {
+                  setSslCertificateFormat(event.currentTarget.value);
+                }
+              }}>
+                <option value="pem">PEM certificate + private key</option>
+                <option value="pfx">PFX / PKCS#12 bundle</option>
+              </select>
+            </label>
+            {sslCertificateFormat === "pem" ? <div className="gateway-form-fields">
+              <label className="form-label">Certificate chain file (.pem/.crt)
+                <input type="file" name="certificateFile" accept=".pem,.crt,.cer,application/x-pem-file" required={!initialRecord || initialRecord.config.certificateSource !== "uploaded"} />
+              </label>
+              <label className="form-label">Private key file (.pem/.key)
+                <input type="file" name="privateKeyFile" accept=".pem,.key,application/x-pem-file" required={!initialRecord || initialRecord.config.certificateSource !== "uploaded"} />
+              </label>
+            </div> : <label className="form-label">PFX / PKCS#12 bundle (.pfx/.p12)
+              <input type="file" name="bundleFile" accept=".pfx,.p12,application/x-pkcs12" required={!initialRecord || initialRecord.config.certificateSource !== "uploaded"} />
+            </label>}
+            <label className="form-label">Certificate password / encrypted PEM key passphrase (if required)
+              <input type="password" name="certificatePassword" autoComplete="new-password" />
+            </label>
+            {initialRecord?.config.certificateSource === "uploaded" && initialRecord.config.certificateActive === true
+              && <input type="hidden" name="certificateUploadId" value={String(initialRecord.config.certificateUploadId ?? "")} />}
+            {initialRecord?.config.certificateSource === "uploaded" && initialRecord.config.certificateActive === true
+              && <input type="hidden" name="certificateActive" value="true" />}
+            <div className="form-note"><AlertTriangle size={15} /><span>Uploading replaces the certificate used by the live WAF on HTTPS port 443. HTTP on port 80 does not use a certificate. Upload the complete chain and a key matching the certificate. The private key is stored in the restricted Docker certificate volume, not in the database or audit log. App Gateway routing records remain saved-only.</span></div>
+          </>}
           {kind === "load_balancer" && <div className="load-balancer-endpoint-preview">
             <span>Frontend endpoint</span>
             <strong>Assigned automatically after save</strong>
@@ -1708,12 +1816,14 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
             <span>Scope: {preview.resourceScope.replace(/_/g, " ")} · unmatched traffic: {preview.defaultAction.toUpperCase()}</span>
             <p>This is a configuration preview, not an active firewall or saved rule.</p>
           </section>}
-          {kind === "ssl_setting" && <div className="form-note"><AlertTriangle size={15} /><span>Enter a secret-store reference only. Do not paste or upload private keys in this form.</span></div>}
+          {kind === "ssl_setting" && sslCertificateSource === "external" && <div className="form-note"><AlertTriangle size={15} /><span>External references are saved as metadata and are not retrieved by the live WAF. Choose certificate upload to install a certificate on the live HTTPS listener.</span></div>}
           {kind === "edge_tls" && <div className="form-note"><AlertTriangle size={15} /><span>Enter a secret-store reference only. Do not paste or upload private keys in this form.</span></div>}
           {kind === "waf_policy" && <div className="form-note"><AlertTriangle size={15} /><span>The local OWASP CRS runtime enforces its bundled rules. This saved policy does not alter runtime settings yet. Microsoft-specific ThreatIntel web-shell rules are not part of OWASP CRS.</span></div>}
           {kind === "edge_waf" && <div className="form-note"><AlertTriangle size={15} /><span>This saves edge WAF intent only; no WAF rules are currently loaded or enforced.</span></div>}
           {error && <div role="alert" className="policy-error">{error}</div>}
-          <div className="form-note"><AlertTriangle size={15} /><span>Saved configurations are audited but are <strong>not deployed to live traffic</strong>.</span></div>
+          <div className="form-note"><AlertTriangle size={15} /><span>{kind === "ssl_setting" && sslCertificateSource === "uploaded"
+            ? <>Uploaded certificates update the live WAF HTTPS listener. App Gateway listener, routing, and minimum-TLS settings remain saved-only.</>
+            : <>Saved configurations are audited but are <strong>not deployed to live traffic</strong>.</>}</span></div>
           <div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button type="submit" className="button button-primary" disabled={saving || (kind === "nsg_rule" && Boolean(onPreview) && !preview)}>{saving ? "Saving…" : kind === "nsg_rule" || kind === "url_rule" || kind === "load_balancer_rule" ? "Save rule" : "Save configuration"}</button></div>
         </form>
       </section>

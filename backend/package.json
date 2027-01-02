@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
-    "test": "tsx --test src/nsgPolicy.test.ts src/liveLoadBalancer.test.ts src/loadBalancerPorts.test.ts",
+    "test": "tsx --test src/nsgPolicy.test.ts src/liveLoadBalancer.test.ts src/loadBalancerPorts.test.ts src/sslCertificateUpload.test.ts",
     "start": "node dist/src/server.js",
     "create-admin": "npm run build && node dist/scripts/create-admin.js",
     "reset-admin": "node dist/scripts/reset-admin.js"
