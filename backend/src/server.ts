@@ -1820,12 +1820,26 @@ app.post("/api/gateway-configs", requireAuth, async (req: AuthenticatedRequest, 
   try {
     client = await pool.connect();
     await client.query("BEGIN");
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`gateway-config-name:${kind.data}:${name.data.toLowerCase()}`],
+    );
+    const duplicateName = await client.query(
+      "SELECT 1 FROM gateway_configs WHERE kind = $1 AND lower(name) = lower($2)",
+      [kind.data, name.data],
+    );
+    if (duplicateName.rowCount && duplicateName.rowCount > 0) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: `A ${kind.data.replace(/_/g, " ")} named "${name.data}" already exists` });
+      return;
+    }
     if (kind.data === "load_balancer" || kind.data === "load_balancer_rule") {
       await ensureLoadBalancerRuntimePorts(client);
     }
     for (const reference of gatewayConfigReferences(kind.data, config.data as Record<string, unknown>)) {
+      const lockReferencedLoadBalancer = kind.data === "load_balancer_rule" && reference.kind === "load_balancer";
       const exists = await client.query(
-        "SELECT 1 FROM gateway_configs WHERE kind = $1 AND lower(name) = lower($2)",
+        `SELECT 1 FROM gateway_configs WHERE kind = $1 AND lower(name) = lower($2)${lockReferencedLoadBalancer ? " FOR UPDATE" : ""}`,
         [reference.kind, reference.name],
       );
       if (exists.rowCount === 0) {
@@ -2214,6 +2228,28 @@ app.delete("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReq
       }
     }
 
+    const deletedRelatedIds: string[] = [];
+    if (configRecord.kind === "load_balancer") {
+      const linkedRules = await client.query(
+        `SELECT id, kind, name, config FROM gateway_configs
+         WHERE kind = 'load_balancer_rule'
+           AND lower(config->>'loadBalancerName') = lower($1)
+         FOR UPDATE`,
+        [configRecord.name],
+      );
+      for (const rule of linkedRules.rows as { id: string; kind: string; name: string; config: Record<string, unknown> }[]) {
+        await client.query(
+          `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)
+           VALUES ($1, 'gateway_config.deleted', $2, $3, $4::jsonb)`,
+          [req.user!.sub, rule.kind, rule.id, JSON.stringify(rule)],
+        );
+        deletedRelatedIds.push(rule.id);
+      }
+      if (deletedRelatedIds.length) {
+        await client.query("DELETE FROM gateway_configs WHERE id = ANY($1::uuid[])", [deletedRelatedIds]);
+      }
+    }
+
     const references = await client.query(
       `SELECT id FROM gateway_configs WHERE
         ($1 = 'ssl_setting' AND kind = 'listener' AND lower(config->>'sslSettingName') = lower($2)) OR
@@ -2275,7 +2311,7 @@ app.delete("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReq
       [req.user!.sub, configRecord.kind, configRecord.id, JSON.stringify(configRecord)],
     );
     await client.query("COMMIT");
-    res.json({ config: configRecord });
+    res.json({ config: configRecord, deletedRelatedIds });
   } catch (error) {
     if (client) {
       try {

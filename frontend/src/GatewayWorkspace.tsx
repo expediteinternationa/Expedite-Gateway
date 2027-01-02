@@ -790,12 +790,18 @@ export function GatewayWorkspace({
   const removeConfig = async (record: GatewayRecord) => {
     const warning = record.kind === "network_security_group"
       ? `Delete NSG ${record.name}? Active policies must be deactivated first.`
+      : record.kind === "load_balancer"
+        ? `Delete load balancer ${record.name}? Its load-balancing rules will also be deleted.`
       : `Delete ${record.name}?`;
     if (!window.confirm(warning)) return;
     setError("");
     try {
-      await apiRequest<{ config: GatewayRecord }>(`/api/gateway-configs/${encodeURIComponent(record.id)}`, { method: "DELETE" });
-      setRecords((current) => current.filter((saved) => saved.id !== record.id));
+      const result = await apiRequest<{ config: GatewayRecord; deletedRelatedIds?: string[] }>(
+        `/api/gateway-configs/${encodeURIComponent(record.id)}`,
+        { method: "DELETE" },
+      );
+      const deletedIds = new Set([record.id, ...(result.deletedRelatedIds ?? [])]);
+      setRecords((current) => current.filter((saved) => !deletedIds.has(saved.id)));
       if (selectedNsgGroup && (record.kind === "nsg_rule" || record.kind === "url_rule")) {
         void refreshNsgDeployment(selectedNsgGroup.id);
       }
