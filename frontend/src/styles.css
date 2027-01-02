@@ -338,6 +338,7 @@ h1{font-family:Manrope,sans-serif;color:#192f3e;font-weight:700;font-size:27px;l
 .gateway-table td{height:52px;border-bottom:1px solid #f0f3f4;color:#566b78;font-size:9px;padding-right:10px}
 .gateway-table tbody tr:last-child td{border-bottom:0}
 .gateway-row-actions{display:flex;align-items:center;gap:3px}
+.gateway-edit-action{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;font-size:9px}
 .stored-badge{display:inline-flex;align-items:center;gap:5px;padding:4px 7px;border-radius:12px;background:#f0f3f4;color:#788791;font-size:8px}
 .stored-badge i{height:5px;width:5px;border-radius:50%;background:#aab5bc}
 .stored-badge.rule-enabled{background:#eaf7f0;color:#198264}

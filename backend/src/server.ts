@@ -783,26 +783,72 @@ const editableGatewayConfigKinds = new Set<GatewayConfigKind>([
   "waf_policy",
   "load_balancer",
   "load_balancer_rule",
+  "apim_backend",
+  "apim_api",
+  "apim_operation",
+  "apim_product",
+  "apim_subscription",
+  "apim_policy",
+  "edge_endpoint",
+  "origin_group",
+  "edge_domain",
+  "edge_tls",
+  "edge_route",
+  "edge_rule_set",
+  "edge_cache",
+  "edge_waf",
+  "traffic_profile",
+  "traffic_endpoint",
+  "network_security_group",
   "nsg_rule",
   "url_rule",
 ]);
 
-async function hasApplicationGatewayDependents(
+async function hasGatewayConfigDependents(
   client: PoolClient,
   kind: GatewayConfigKind,
   name: string,
 ): Promise<boolean> {
   const result = await client.query(
     `SELECT 1 FROM gateway_configs WHERE
+       ($1 = 'ssl_setting' AND kind = 'listener' AND lower(config->>'sslSettingName') = lower($2)) OR
        ($1 = 'backend_pool' AND (
          (kind = 'health_probe' AND lower(config->>'backendPoolName') = lower($2)) OR
          (kind = 'routing_rule' AND lower(config->>'backendPoolName') = lower($2)) OR
          (kind = 'load_balancer' AND lower(config->>'backendPoolName') = lower($2))
        )) OR
        ($1 = 'backend_setting' AND kind = 'routing_rule' AND lower(config->>'backendSettingName') = lower($2)) OR
-       ($1 = 'health_probe' AND kind = 'load_balancer' AND lower(config->>'healthProbeName') = lower($2)) OR
        ($1 = 'listener' AND kind = 'routing_rule' AND lower(config->>'listenerName') = lower($2)) OR
-       ($1 = 'ssl_setting' AND kind = 'listener' AND lower(config->>'sslSettingName') = lower($2))
+       ($1 = 'health_probe' AND kind = 'load_balancer' AND lower(config->>'healthProbeName') = lower($2)) OR
+       ($1 = 'load_balancer' AND kind = 'load_balancer_rule' AND lower(config->>'loadBalancerName') = lower($2)) OR
+       ($1 = 'apim_backend' AND kind = 'apim_api' AND lower(config->>'backendName') = lower($2)) OR
+       ($1 = 'apim_api' AND (
+         (kind IN ('apim_operation', 'apim_policy') AND lower(config->>'apiName') = lower($2)) OR
+         (kind = 'apim_product' AND EXISTS (
+           SELECT 1 FROM jsonb_array_elements_text(config->'apiNames') AS api_names(api_name)
+           WHERE lower(api_names.api_name) = lower($2)
+         ))
+       )) OR
+       ($1 = 'apim_product' AND kind = 'apim_subscription' AND lower(config->>'productName') = lower($2)) OR
+       ($1 = 'edge_endpoint' AND (
+         (kind = 'edge_domain' AND lower(config->>'endpointName') = lower($2)) OR
+         (kind = 'edge_route' AND lower(config->>'endpointName') = lower($2)) OR
+         (kind = 'edge_waf' AND lower(config->>'endpointName') = lower($2))
+       )) OR
+       ($1 = 'origin_group' AND kind = 'edge_route' AND lower(config->>'originGroupName') = lower($2)) OR
+       ($1 = 'edge_domain' AND (
+         (kind = 'edge_tls' AND lower(config->>'domainName') = lower($2)) OR
+         (kind = 'edge_route' AND lower(config->>'domainName') = lower($2))
+       )) OR
+       ($1 = 'edge_route' AND (
+         (kind = 'edge_rule_set' AND lower(config->>'routeName') = lower($2)) OR
+         (kind = 'edge_cache' AND lower(config->>'routeName') = lower($2))
+       )) OR
+       ($1 = 'traffic_profile' AND kind = 'traffic_endpoint' AND lower(config->>'profileName') = lower($2)) OR
+       ($1 = 'network_security_group' AND (
+         (kind = 'nsg_rule' AND lower(config->>'networkSecurityGroupName') = lower($2)) OR
+         (kind = 'url_rule' AND lower(config->>'networkSecurityGroupName') = lower($2))
+       ))
      LIMIT 1`,
     [kind, name],
   );
@@ -2113,41 +2159,42 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
           return;
         }
       }
-      if (["backend_pool", "backend_setting", "health_probe", "listener", "ssl_setting"].includes(editableKind)
-        && String(existing.rows[0].name).toLowerCase() !== name.data.toLowerCase()
-        && await hasApplicationGatewayDependents(client, editableKind, String(existing.rows[0].name))) {
+      const existingName = String(existing.rows[0].name);
+      const renaming = existingName.toLowerCase() !== name.data.toLowerCase();
+      if (renaming && await hasGatewayConfigDependents(client, editableKind, existingName)) {
         await client.query("ROLLBACK");
         res.status(409).json({ error: "Update or remove dependent configurations before renaming this item" });
         return;
       }
-      if (editableKind === "load_balancer" && String(existing.rows[0].name).toLowerCase() !== name.data.toLowerCase()) {
-        const linkedRules = await client.query(
-          "SELECT 1 FROM gateway_configs WHERE kind = 'load_balancer_rule' AND lower(config->>'loadBalancerName') = lower($1)",
-          [existing.rows[0].name],
-        );
-        if (linkedRules.rowCount && linkedRules.rowCount > 0) {
-          await client.query("ROLLBACK");
-          res.status(409).json({ error: "Delete this load balancer's rules before changing its name" });
-          return;
+      if (editableKind === "network_security_group") {
+        await lockNsgPolicyGroups(client, [existingName]);
+        if (renaming) {
+          const activePolicy = await client.query(
+            "SELECT active_deployment_id FROM nsg_policy_states WHERE network_security_group_id = $1 FOR UPDATE",
+            [id.data],
+          );
+          if (activePolicy.rows[0]?.active_deployment_id) {
+            await client.query("ROLLBACK");
+            res.status(409).json({ error: "Deactivate this NSG policy before changing the group name" });
+            return;
+          }
         }
       }
-      if (editableKind.startsWith("apim_") && String(existing.rows[0].name).toLowerCase() !== name.data.toLowerCase()) {
-        const linkedRecords = await client.query(
-          `SELECT 1 FROM gateway_configs WHERE
-             ($1 = 'apim_backend' AND kind = 'apim_api' AND lower(config->>'backendName') = lower($2)) OR
-             ($1 = 'apim_api' AND (
-               (kind IN ('apim_operation', 'apim_policy') AND lower(config->>'apiName') = lower($2)) OR
-               (kind = 'apim_product' AND EXISTS (
-                 SELECT 1 FROM jsonb_array_elements_text(config->'apiNames') AS api_names(api_name)
-                 WHERE lower(api_names.api_name) = lower($2)
-               ))
-             )) OR
-             ($1 = 'apim_product' AND kind = 'apim_subscription' AND lower(config->>'productName') = lower($2))`,
-          [editableKind, existing.rows[0].name],
+      if (editableKind === "traffic_endpoint") {
+        const endpoint = config.data as { profileName: string; geographicLocation?: string; sourceCidrs: string[] };
+        const profile = await client.query(
+          "SELECT config->>'routingMethod' AS routing_method FROM gateway_configs WHERE kind = 'traffic_profile' AND lower(name) = lower($1)",
+          [endpoint.profileName],
         );
-        if (linkedRecords.rowCount && linkedRecords.rowCount > 0) {
+        const routingMethod = profile.rows[0]?.routing_method;
+        if (routingMethod === "geographic" && !endpoint.geographicLocation?.trim()) {
           await client.query("ROLLBACK");
-          res.status(409).json({ error: "Remove or update the linked API Management records before changing this name" });
+          res.status(400).json({ error: "Geographic routing profiles require a location on each endpoint" });
+          return;
+        }
+        if (routingMethod === "subnet" && endpoint.sourceCidrs.length === 0) {
+          await client.query("ROLLBACK");
+          res.status(400).json({ error: "Subnet routing profiles require at least one source CIDR on each endpoint" });
           return;
         }
       }
@@ -2185,6 +2232,8 @@ app.put("/api/gateway-configs/:id", requireAuth, async (req: AuthenticatedReques
       if (oldGroupName.toLowerCase() !== newGroupName.toLowerCase()) {
         await markNsgPolicyPending(client, newGroupName);
       }
+    } else if (editableKind === "network_security_group") {
+      await markNsgPolicyPending(client, name.data);
     }
     await client.query(
       `INSERT INTO audit_logs (user_id, action, resource_type, resource_id, details)

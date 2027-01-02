@@ -1112,9 +1112,7 @@ export function GatewayWorkspace({
                             : <span className="stored-badge"><i />Stored only</span>}</td>
                         </>}
                         <td>{user && hasModulePermission(user, permissionForGatewayKind(record.kind), "operate") && <div className="gateway-row-actions">
-                          {(record.kind === "backend_pool" || record.kind === "backend_setting" || record.kind === "health_probe" || record.kind === "listener" || record.kind === "routing_rule" || record.kind === "ssl_setting" || record.kind === "nsg_rule" || record.kind === "waf_policy" || record.kind === "url_rule" || record.kind === "load_balancer" || record.kind === "load_balancer_rule" || record.kind.startsWith("apim_")) && <>
-                            <button className="plain-icon-button" aria-label={`${record.kind === "waf_policy" ? "Manage rules for" : "Edit"} ${record.name}`} title={record.kind === "waf_policy" ? "Manage rules" : "Edit configuration"} onClick={() => { setEditingRecord(record); setError(""); setModalOpen(true); }}><Pencil size={14} /></button>
-                          </>}
+                          <button className="plain-icon-button gateway-edit-action" aria-label={`Edit ${record.name}`} title="Edit configuration" onClick={() => { setEditingRecord(record); setError(""); setModalOpen(true); }}><Pencil size={14} /><span>Edit</span></button>
                           {(record.kind === "nsg_rule" || record.kind === "url_rule") && canWrite && <button className="plain-icon-button" aria-label={`Duplicate ${record.name}`} title="Duplicate rule" onClick={() => void duplicateRule(record)}><Plus size={14} /></button>}
                           {(record.kind === "nsg_rule" || record.kind === "url_rule") && <>
                             <button className="plain-icon-button" aria-label={`${record.config.enabled === true ? "Disable" : "Enable"} ${record.name}`} title={record.config.enabled === true ? "Disable rule" : "Enable rule"} onClick={() => void toggleNsgRule(record)}>{record.config.enabled === true ? <ToggleRight size={17} /> : <ToggleLeft size={17} />}</button>
@@ -1625,6 +1623,9 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
               const required = field.name === "sslSettingName" && kind === "listener"
                 ? listenerProtocol === "https"
                 : !field.label.includes("optional");
+              const sslNotApplicable = field.name === "sslSettingName"
+                && kind === "listener"
+                && listenerProtocol !== "https";
               const textDefault = typeof savedValue === "string" || typeof savedValue === "number"
                 ? savedValue
                 : typeof field.defaultValue === "string" || typeof field.defaultValue === "number"
@@ -1637,10 +1638,11 @@ function GatewayConfigModal({ kind, records, saving, error, onClose, onSubmit, o
                     {field.type === "select" ? <select
                       name={field.name}
                       required={required}
+                      disabled={sslNotApplicable}
                       onChange={field.name === "protocol" && kind === "listener" ? (event) => setListenerProtocol(event.currentTarget.value) : undefined}
                       defaultValue={String(savedValue ?? (field.referenceKind ? "" : field.defaultValue ?? field.options?.[0]?.value ?? ""))}>
                       {field.options?.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-                      {field.referenceKind && <><option value="">{referenceOptions.length ? "Select a saved item" : `Save a ${field.referenceKind.replace(/_/g, " ")} first`}</option>{referenceOptions.map((record) => <option key={record.id} value={record.name}>{record.name}</option>)}</>}
+                      {field.referenceKind && <><option value="">{sslNotApplicable ? "Not required for HTTP" : referenceOptions.length ? "Select a saved item" : `Save a ${field.referenceKind.replace(/_/g, " ")} first`}</option>{referenceOptions.map((record) => <option key={record.id} value={record.name}>{record.name}</option>)}</>}
                     </select>
                       : field.type === "textarea"
                         ? <textarea name={field.name} required={!field.label.includes("optional")} placeholder={field.placeholder} rows={4} defaultValue={textDefault} />
