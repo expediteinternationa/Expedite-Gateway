@@ -5,6 +5,8 @@ certificate_file=${SSL_CERT_FILE:-/etc/nginx/conf/server.crt}
 private_key_file=${SSL_CERT_KEY_FILE:-/etc/nginx/conf/server.key}
 status_file=${WAF_CERT_RELOAD_STATUS_FILE:-/etc/nginx/conf/.runtime/reloaded.sha256}
 
+mkdir -p "$(dirname "$status_file")"
+
 fingerprint() {
   certificate_hash=$(sha256sum "$certificate_file" | cut -d ' ' -f 1)
   private_key_hash=$(sha256sum "$private_key_file" | cut -d ' ' -f 1)
@@ -17,7 +19,7 @@ write_status() {
   mv "$status_tmp" "$status_file"
 }
 
-nginx -g 'daemon off;' &
+/docker-entrypoint.sh nginx -g 'daemon off;' &
 nginx_pid=$!
 trap 'kill -QUIT "$nginx_pid" 2>/dev/null || true; wait "$nginx_pid"; exit 0' TERM INT
 
